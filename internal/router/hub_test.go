@@ -93,12 +93,7 @@ func newTestHubWith(t *testing.T, mutate func(*HubOptions)) *testHub {
 	registry := tool.NewRegistry()
 	registry.MustRegister(tool.NewReplyTool(cfg.Chat.EnableReplyAt))
 	registry.MustRegister(tool.NewWaitTool())
-	registry.MustRegister(tool.NewStopTool())
-
-	filter, err := chat.NewFilter(nil, nil, nil)
-	if err != nil {
-		t.Fatalf("创建过滤器失败: %v", err)
-	}
+	filter := chat.NewFilter(nil, nil, nil)
 
 	sender := &fakeSender{}
 	// 父 context 用 Background：Hub 必须自己派生 ctx 并在 Close 时取消，
@@ -294,6 +289,41 @@ func sessionIDOf(target string) string {
 		Scope:     domain.ScopeGroup,
 		TargetID:  target,
 	}.ID()
+}
+
+// TestHubCloseSessionEvictsRuntime 防：WebUI 删会话前只删库行、
+// 不摘运行时 —— 活着的 runtime 收到下一条消息会把会话行重新
+// Upsert 回来，用户看到「删掉的会话又冒出来了」。
+// 这条保护此前写在 web/delete.go 里，但断言的接口没人实现，从未生效。
+func TestHubCloseSessionEvictsRuntime(t *testing.T) {
+	h := newTestHub(t)
+
+	h.hub.Dispatch(groupMessage("m1", "g1", "u1", "小明", "你好"), domain.ScopeGroup, "g1", "bot-1")
+	if got := h.hub.ActiveCount(); got != 1 {
+		t.Fatalf("投递后 ActiveCount = %d，期望 1", got)
+	}
+
+	id := sessionIDOf("g1")
+	h.hub.CloseSession(id)
+
+	if got := h.hub.ActiveCount(); got != 0 {
+		t.Errorf("CloseSession 后 ActiveCount = %d，期望 0", got)
+	}
+	h.hub.mu.RLock()
+	_, still := h.hub.runtimes[id]
+	h.hub.mu.RUnlock()
+	if still {
+		t.Error("CloseSession 应从 runtimes 表里摘掉该会话")
+	}
+
+	// 关闭不存在的会话不应 panic。
+	h.hub.CloseSession("no-such-session")
+
+	// 摘掉后，下一条消息应新建 runtime（而不是复用已关闭的）。
+	h.hub.Dispatch(groupMessage("m2", "g1", "u1", "小明", "再来"), domain.ScopeGroup, "g1", "bot-1")
+	if got := h.hub.ActiveCount(); got != 1 {
+		t.Errorf("再次投递后 ActiveCount = %d，期望重建为 1", got)
+	}
 }
 
 // TestHubCloseStopsRuntimesAndSweep 防的是 Hub.Close 死锁与 sweep 协程泄漏。

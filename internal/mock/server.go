@@ -118,27 +118,17 @@ type Options struct {
 	Planner func(req *RecordedRequest, call int) *Reply
 	// Replyer 决定 Replyer 请求（无工具）返回什么。
 	Replyer func(req *RecordedRequest, call int) *Reply
-	// Latency 是模拟延迟。
-	Latency time.Duration
 	// EmbeddingDim 是 /embeddings 返回的向量维度；0 表示 1024。
 	EmbeddingDim int
-	// EmbeddingStatus 非 0 时 /embeddings 一律返回该状态码，
-	// 用于模拟 429 限流等故障（embedding 客户端对 429 有专门的退避路径）。
-	EmbeddingStatus int
-	// EmbeddingLatency 是 /embeddings 的模拟延迟，用于测慢响应。
-	EmbeddingLatency time.Duration
 }
 
 // Reply 是一次模拟回复。
 type Reply struct {
 	// Text 是正文。
 	Text string
-	// Reasoning 是模拟的推理内容。
-	Reasoning string
 	// ToolCalls 是工具调用。为空则返回纯文本。
 	ToolCalls []ToolCall
-	// PromptTokens / CompletionTokens 用于统计。
-	PromptTokens     int
+	// CompletionTokens 用于统计。
 	CompletionTokens int
 	// HTTPStatus 非 0 时返回该状态码，用于模拟错误。
 	HTTPStatus int
@@ -169,19 +159,13 @@ type Server struct {
 	requests []*RecordedRequest
 	planner  int
 	replyer  int
-	// embedRequests 单独记录 /embeddings 的请求文本。
 	//
 	// 不混进 requests：WaitForLLMCalls / PlannerRequests 等辅助方法
 	// 的语义都是「对话请求」，混入向量请求会让现有测试的计数全部漂移。
-	embedRequests [][]string
 }
 
 // NewServer 创建并启动模拟服务。
 func NewServer(opts Options) *Server {
-	if opts.Latency == 0 {
-		opts.Latency = 0
-	}
-
 	s := &Server{opts: opts}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.handle))
 	return s
@@ -201,31 +185,6 @@ func (s *Server) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.requests)
-}
-
-// EmbedRequests 返回 /embeddings 每次调用收到的输入文本批次。
-func (s *Server) EmbedRequests() [][]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([][]string, len(s.embedRequests))
-	copy(out, s.embedRequests)
-	return out
-}
-
-// EmbedCount 返回 /embeddings 调用次数。
-func (s *Server) EmbedCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.embedRequests)
-}
-
-// Reset 清空记录。
-func (s *Server) Reset() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.requests = nil
-	s.planner = 0
-	s.replyer = 0
 }
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
@@ -280,10 +239,6 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	opts := s.opts
 	s.mu.Unlock()
 
-	if opts.Latency > 0 {
-		time.Sleep(opts.Latency)
-	}
-
 	// 决定回复内容。
 	switch {
 	case rec.HasTools && opts.Planner != nil:
@@ -291,7 +246,16 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	case !rec.HasTools && opts.Replyer != nil:
 		reply = opts.Replyer(rec, call)
 	case rec.HasTools:
-		reply = ToolReply("stop", "{}")
+		// 默认 Planner 语义是「想结束这一轮，但不说话」。
+		//
+		// 参考实现 1.4.8 已删除 stop 工具，把「结束本轮」并进 wait：
+		// 不填 seconds 就是结束本轮（tool.MetaWaitEndsTurn == "1"），
+		// 填了 seconds 才是定时等待。所以这里必须是不带参数的 wait。
+		//
+		// 不能保留 "stop"：那个工具已经不存在了，模型（这里是假服务）
+		// 调它会拿到「工具不存在」的错误结果，循环不会结束，
+		// 一路空转到 MAX_INTERNAL_ROUNDS，测试就只剩超时这一种结果。
+		reply = ToolReply("wait", "{}")
 	default:
 		reply = TextReply("嗯嗯")
 	}
@@ -335,7 +299,6 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	s.embedRequests = append(s.embedRequests, req.Input)
 	opts := s.opts
 	s.mu.Unlock()
 
@@ -343,14 +306,6 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	if dim == 0 {
 		dim = 1024
 	}
-	if opts.EmbeddingLatency > 0 {
-		time.Sleep(opts.EmbeddingLatency)
-	}
-	if opts.EmbeddingStatus != 0 {
-		writeError(w, opts.EmbeddingStatus, "模拟 embedding 故障")
-		return
-	}
-
 	data := make([]any, 0, len(req.Input))
 	for i, text := range req.Input {
 		data = append(data, map[string]any{
@@ -428,13 +383,6 @@ func writeReplyStream(w http.ResponseWriter, model string, reply *Reply) {
 		"choices": []any{choice(map[string]any{"role": "assistant", "content": ""}, nil)},
 	})
 
-	if reply.Reasoning != "" {
-		send(map[string]any{
-			"id": "chatcmpl-mock", "model": model,
-			"choices": []any{choice(map[string]any{"reasoning_content": reply.Reasoning}, nil)},
-		})
-	}
-
 	finish := "stop"
 	if len(reply.ToolCalls) > 0 {
 		finish = "tool_calls"
@@ -470,10 +418,7 @@ func writeReplyStream(w http.ResponseWriter, model string, reply *Reply) {
 		})
 	}
 
-	promptTokens := reply.PromptTokens
-	if promptTokens == 0 {
-		promptTokens = 100
-	}
+	promptTokens := 100
 	send(map[string]any{
 		"id": "chatcmpl-mock", "model": model,
 		"choices": []any{choice(map[string]any{}, map[string]any{"finish_reason": finish})},
@@ -504,19 +449,12 @@ func writeReply(w http.ResponseWriter, model string, reply *Reply) {
 			"content": reply.Text,
 		}
 	}
-	if reply.Reasoning != "" {
-		msg["reasoning_content"] = reply.Reasoning
-	}
-
 	finish := "stop"
 	if len(reply.ToolCalls) > 0 {
 		finish = "tool_calls"
 	}
 
-	promptTokens := reply.PromptTokens
-	if promptTokens == 0 {
-		promptTokens = 100
-	}
+	promptTokens := 100
 
 	resp := map[string]any{
 		"id":    "chatcmpl-mock",

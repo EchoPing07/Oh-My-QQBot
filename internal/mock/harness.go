@@ -47,7 +47,7 @@ type Harness struct {
 
 	// Store 是运行时配置：改配置请走 Harness.Update（校验 + OnSave 钩子
 	// + 快照替换，与生产 Store.Update 同一条路径），下一轮请求即可读到新值。
-	// 断言当前配置用 Harness.Config()（只读副本）。
+	// 断言当前配置用 Store.Get()（快照指针按契约只读）。
 	Store *config.Store
 	DB    *store.DB
 	// Filter 是路由器用的过滤器。生产里由 app.go 的 OnSave 钩子在配置
@@ -57,6 +57,15 @@ type Harness struct {
 	Send      *RecordingSender
 	Prompts   *prompt.Manager
 	Embedding *embedding.Client
+	// Emoji 是真实的表情包管理器，Emoji.Enabled 且测试没有注入假收藏器时非 nil。
+	//
+	// 端到端测试用它直接播种表情包（Harness.SeedEmoji）并断言选图结果。
+	Emoji *emoji.Manager
+
+	// Admin 记录群管理工具（set_mute / kick_member / recall_message）
+	// 对平台接口的调用。端到端测试靠它断言「工具真的调了接口、
+	// 请求字段是对的」，而不是只断言「没报错」。
+	Admin *RecordingAdmin
 
 	cancel context.CancelFunc
 }
@@ -88,7 +97,8 @@ type HarnessOptions struct {
 	// SetupConfig 在配置就绪、但组件尚未创建前调用。
 	// 用于打开记忆/表情包/关键词等新功能，不影响旧测试。
 	SetupConfig func(cfg *config.Config)
-	// ExtraTools 是额外注册的工具，在三个内置工具之后注册。
+	// ExtraTools 是额外注册的工具，在内置工具（reply + wait，
+	// 以及按配置注册的可选工具）之后注册。
 	ExtraTools []tool.Tool
 	// Emoji 可以注入一个假的收藏器；nil 表示不启用。
 	Emoji router.EmojiCollector
@@ -119,7 +129,10 @@ func NewHarness(t *testing.T, opts HarnessOptions) *Harness {
 	cfg.QQ.AppID = "mock"
 	cfg.QQ.AppSecret = "mock"
 	cfg.Chat.Timing.DebounceMode = opts.DebounceMode
-	cfg.Chat.Timing.ReplyTriggerMode = opts.TriggerMode
+	// TriggerMode 字段已随 reply_trigger_mode 配置一起删除：
+	// 1.4.8 只有一个门控（每批抽签），不再有 frequency/dynamic 双轨可选。
+	// 保留 opts.TriggerMode 这个字段是为了不破坏现有测试的构造代码，
+	// 但它不再影响任何行为。
 	cfg.Chat.Timing.InevitableAtReply = true
 	if opts.TalkValue != nil {
 		cfg.Chat.Timing.TalkValue = *opts.TalkValue
@@ -199,9 +212,19 @@ func NewHarness(t *testing.T, opts HarnessOptions) *Harness {
 	embedClient := embedding.New(cfgStore)
 
 	registry := tool.NewRegistry()
+	// 与生产略有不同：这里用 NewReplyToolFunc，只按配置决定是否暴露 attach_at，
+	// 不区分群聊/私聊。原因是 harness 与生产一样只装配**一个** registry
+	// （Hub 是所有会话共用的），而场景判定要按会话算 ——
+	// 生产里同样如此，所以 attach_at 的场景差异由 agent 侧在
+	// runtime_helpers 的 attach_at 解析失败路径上兜住（发不出去就跳过）。
 	registry.MustRegister(tool.NewReplyToolFunc(func() bool { return cfgStore.Get().Chat.EnableReplyAt }))
 	registry.MustRegister(tool.NewWaitTool())
-	registry.MustRegister(tool.NewStopTool())
+	// 工具结果暂存 + 回查工具。与 app.go 一致：始终注册 ——
+	// 「超长结果被截短」这个事实需要一句可执行的解释，
+	// 而不是让模型以为结果就只有预览那么长（第 34 条：harness 必须与
+	// 真实启动路径同构，否则测出来的结论不可信）。
+	toolResults := tool.NewToolResultStore()
+	registry.MustRegister(tool.NewReadToolResultTool(toolResults))
 
 	// 按配置注册可选工具，与 app.go 的逻辑保持一致。
 	//
@@ -209,22 +232,60 @@ func NewHarness(t *testing.T, opts HarnessOptions) *Harness {
 	// harness 一旦与真实启动路径不一致，测出来的结论就不可信
 	// ——「开了记忆开关但工具没注册」这类缺陷会在 harness 里被掩盖。
 	if cfg.Memory.Enabled {
-		registry.MustRegister(tool.NewQueryMemoryTool())
+		registry.MustRegister(tool.NewQueryMemoryToolWithStore(toolResults))
 	}
-	if cfg.Emoji.Enabled {
-		registry.MustRegister(tool.NewSendEmojiTool())
-		registry.MustRegister(tool.NewShowEmojiListTool())
+	// query_person_profile 的注册条件与 app.go 一致：记忆开关 + 画像开关。
+	// 与 profile 自动注入共用同一对开关 —— 画像是同一条链路的数据。
+	if cfg.Memory.Enabled && cfg.Memory.ProfileEnabled {
+		registry.MustRegister(tool.NewQueryPersonProfileTool())
 	}
+	// 表情包工具已删除（1.4.8 删了 send_emoji.py / show_emoji_list.py，
+	// 能力并入 reply 的 attach_emoji）。这里刻意**不留**任何注册，
+	// 与 app.go 保持一致 —— 若 harness 偷偷注册，测试就会看着一个
+	// 生产里不存在的工具通过。
+
+	// 群管理工具（禁言 / 踢人 / 撤回），与 app.go 保持一致。
+	//
+	// 三个工具各受 [qq.admin] 开关控制，默认 mute/recall = true、kick = false
+	// （对齐参考实现 settings.py:101-146）。harness 必须**按同一份配置判断**
+	// 注册 —— 生产开关关掉时工具不注册，harness 若无条件注册，
+	// 「工具其实没注册」这类缺陷在 harness 里永远测不出来（AGENTS 第 34 条）。
+	//
+	// API 用 RecordingAdmin 替身：harness 不连真 QQ，但必须把
+	// 「调了哪个接口、传了什么参数」记录下来，否则端到端测试只能
+	// 断言「没报错」，证明不了请求体字段是对的。
+	adminAPI := &RecordingAdmin{}
+	adminCfg := cfgStore.Get().QQ.Admin
+	adminOpts := tool.AdminOptions{
+		API:            adminAPI,
+		Lookup:         db.Messages(),
+		Sessions:       db.Sessions(),
+		AllowedGroups:  adminCfg.AllowedGroups,
+		ProtectedUsers: adminCfg.ProtectedUsers,
+		MinDuration:    adminCfg.MinMuteSeconds,
+		MaxDuration:    adminCfg.MaxMuteSeconds,
+		// 与 app.go 同一个取值函数：bot-openid 是 SendMessageIn 用的账号 ID。
+		BotIDs: func() []string {
+			return []string{"bot-openid", cfgStore.Get().Bot.AccountID, cfgStore.Get().QQ.UnifiedAccountID}
+		},
+	}
+	if adminCfg.Mute {
+		registry.MustRegister(tool.NewSetMuteTool(adminOpts))
+	}
+	if adminCfg.Kick {
+		registry.MustRegister(tool.NewKickMemberTool(adminOpts))
+	}
+	if adminCfg.Recall {
+		registry.MustRegister(tool.NewRecallMessageTool(adminOpts))
+	}
+
 	for _, extra := range opts.ExtraTools {
 		registry.MustRegister(extra)
 	}
 
 	// 与 app.go 一致：过滤器吃配置里的初始屏蔽词/正则/白名单，
 	// 而不是空集合 —— 否则「初始配置就带屏蔽词」的场景测不到。
-	filter, err := chat.NewFilter(cfg.Message.BanWords, cfg.Message.BanRegexes, cfg.Message.GroupWhitelist)
-	if err != nil {
-		t.Fatalf("创建过滤器失败: %v", err)
-	}
+	filter := chat.NewFilter(cfg.Message.BanWords, cfg.Message.BanRegexes, cfg.Message.GroupWhitelist)
 
 	// 与 app.go 一致：机器人自身 ID 进过滤名单。
 	// bot-openid 是 SendMessageIn 用的账号 ID，必须含它，否则
@@ -241,6 +302,21 @@ func NewHarness(t *testing.T, opts HarnessOptions) *Harness {
 
 	sender := &RecordingSender{}
 
+	// 与 app.go 同构：表情包开关打开时构建真的 emoji.Manager。
+	//
+	// 以前 harness 只把 opts.Emoji（假收藏器）交给 Hub，而假收藏器没有
+	// 选图能力 —— 于是「选图」这条链路在所有 harness 测试里都不存在
+	// （Runtime.emojiPicker 断言失败 → 走旧路径）。这正是 harness 与
+	// 生产不一致会掩盖缺陷的那类问题（AGENTS.md 第 34 条）。
+	//
+	// opts.Emoji 非 nil 时仍然优先用它：那是「只测收藏、不想建真库」的场景。
+	var emojiMgr *emoji.Manager
+	var emojiCollector router.EmojiCollector = opts.Emoji
+	if emojiCollector == nil && cfg.Emoji.Enabled {
+		emojiMgr = emoji.New(cfgStore, db, client, embedClient)
+		emojiCollector = emojiMgr
+	}
+
 	ctx, cancel := context.WithCancel(t.Context())
 	hub := router.NewHub(ctx, router.HubOptions{
 		Config:    cfgStore,
@@ -250,7 +326,7 @@ func NewHarness(t *testing.T, opts HarnessOptions) *Harness {
 		Registry:  registry,
 		Sender:    sender,
 		Filter:    filter,
-		Emoji:     opts.Emoji,
+		Emoji:     emojiCollector,
 		Embedding: embedClient,
 	})
 
@@ -264,11 +340,16 @@ func NewHarness(t *testing.T, opts HarnessOptions) *Harness {
 		Send:      sender,
 		Prompts:   prompts,
 		Embedding: embedClient,
+		Emoji:     emojiMgr,
+		Admin:     adminAPI,
 		cancel:    cancel,
 	}
 
 	t.Cleanup(func() {
 		hub.Close()
+		if emojiMgr != nil {
+			emojiMgr.Close()
+		}
 		srv.Close()
 		db.Close()
 	})
@@ -278,20 +359,6 @@ func NewHarness(t *testing.T, opts HarnessOptions) *Harness {
 
 // Server 返回模拟 LLM 服务。
 func (h *Harness) Server() *Server { return h.srv }
-
-// Config 返回当前配置快照的副本，仅供测试断言。
-//
-// 返回副本而不是 Store.Get() 的指针：快照指针按契约是只读的，
-// 直接暴露出去等于邀请测试就地改字段 —— 那样既不触发 OnSave 钩子、
-// 也不走 Validate，和「绕过 Store.Update」是同一个坑（audit 11 P2-28）。
-func (h *Harness) Config() *config.Config {
-	h.t.Helper()
-	clone, err := h.Store.Get().Clone()
-	if err != nil {
-		h.t.Fatalf("克隆配置快照失败: %v", err)
-	}
-	return clone
-}
 
 // Update 走生产同一条路径改配置：Clone → 改 → Validate → 落盘（临时目录）
 // → 换快照 → OnSave 钩子（过滤器等派生状态跟着刷新）。
@@ -350,17 +417,17 @@ func (h *Harness) SendWebUIMessage(userName, text string) string {
 	seq := time.Now().UnixNano()
 	msgID := fmt.Sprintf("webui-%d", seq)
 	msg := &domain.Message{
-		ID:        msgID,
-		Platform:  domain.PlatformWebUI,
-		MessageID: msgID,
-		UserID:    domain.WebUITargetID,
-		UserName:  userName,
-		IsGroup:   false,
-		IsAt:      true,
-		Segments:  []domain.Segment{domain.Text(text)},
-		PlainText: text,
+		ID:         msgID,
+		Platform:   domain.PlatformWebUI,
+		MessageID:  msgID,
+		UserID:     domain.WebUITargetID,
+		UserName:   userName,
+		IsGroup:    false,
+		IsAt:       true,
+		Segments:   []domain.Segment{domain.Text(text)},
+		PlainText:  text,
 		ReceivedAt: time.Now(),
-		AccountID: domain.WebUIAccountID,
+		AccountID:  domain.WebUIAccountID,
 	}
 	h.Hub.Dispatch(msg, domain.ScopePrivate, domain.WebUITargetID, domain.WebUIAccountID)
 	return domain.WebUISessionKey().ID()
@@ -511,26 +578,81 @@ func fakePNG() []byte {
 	return buf.Bytes()
 }
 
-// WaitForSend 等待至少一条消息发出，返回**最新**一条的文本，超时则失败。
+// WaitForSend 等待一轮回复发完，返回**最新**一条的文本，超时则失败。
 //
 // 返回最新而不是最早（audit 11 P2-25）：多轮测试里最早一条通常是
 // 上一轮的旧内容，对着它断言会得到「假绿」。
-// 需要全部出站文本时用 WaitForSendCount。
+//
+// **内部会等本轮发完再返回**（见 WaitForSendSettled）。原因（AGENTS 第 216 条）：
+// 回复现在会被概率性拆成多条（对齐参考 utils.py:172-353 的合并概率），
+// 同一条回复这次 1 条、下次 2 条都可能。只等到第一条就返回会让调用方
+// 读到一个**半截结果**，表现为「断言正文含某段话」偶发失败 ——
+// 那段话恰好在第二条里。
+//
+// 因此这里取的是「本轮最后一条」，不是「第一条」。需要全部出站文本时
+// 用 WaitForSendSettled。
 func (h *Harness) WaitForSend(timeout time.Duration) string {
 	h.t.Helper()
 
+	texts := h.WaitForSendSettled(timeout, defaultSettleQuiet)
+	if len(texts) == 0 {
+		h.t.Fatalf("等待发送超时（%v）。一条都没发出，LLM 请求 %d 次", timeout, h.srv.Count())
+	}
+	return texts[len(texts)-1]
+}
+
+// defaultSettleQuiet 是「本轮发完」的静默窗口。
+//
+// 500ms：拆条之间的间隔来自打字延迟，而测试普遍把 TypingSpeed 设为 0，
+// 所以真实间隔是「同一轮内下一条发送」的毫秒级开销。
+// 给 500ms 是留足余量，又不至于让每条断言都白等半秒。
+const defaultSettleQuiet = 500 * time.Millisecond
+
+// WaitForSendSettled 等待「这一轮真的发完了」，返回本轮全部出站文本。
+//
+// 为什么需要它（AGENTS 第 216 条）：回复现在会被**概率性**拆成多条
+// （对齐参考 utils.py:172-353 的合并概率），同一条回复这次发 1 条、
+// 下次发 2 条都可能。只等「第一条发出」就去断言，会读到半截结果 ——
+// 典型现象是「断言正文含某段话」偶发失败，因为那段话在第二条里；
+// 或「断言只发了一条」偶发失败，因为第二条还没来得及发。
+//
+// 判据用的是「静默窗口」而不是「发够 N 条」：持续 quiet 时间内
+// 没有新的出站记录，就认为本轮结束。这是唯一不依赖猜测条数的判据。
+//
+// 前提是至少等到一条：一条都没发时继续等到 timeout，然后失败。
+func (h *Harness) WaitForSendSettled(timeout, quiet time.Duration) []string {
+	h.t.Helper()
+
+	if quiet <= 0 {
+		quiet = 300 * time.Millisecond
+	}
 	deadline := time.Now().Add(timeout)
+
+	var (
+		lastCount int
+		lastGrow  = time.Now()
+	)
 	for time.Now().Before(deadline) {
-		if texts := h.Send.Texts(); len(texts) > 0 {
-			return texts[len(texts)-1]
+		n := len(h.Send.Texts())
+		if n != lastCount {
+			lastCount = n
+			lastGrow = time.Now()
+		} else if n > 0 && time.Since(lastGrow) >= quiet {
+			return h.Send.Texts()
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	h.t.Fatalf("等待发送超时（%v）。已发出 %d 条，LLM 请求 %d 次",
-		timeout, len(h.Send.Texts()), h.srv.Count())
-	return ""
+	h.t.Fatalf("等待发送静默超时（%v，静默窗口 %v）。已发出 %d 条，LLM 请求 %d 次",
+		timeout, quiet, len(h.Send.Texts()), h.srv.Count())
+	return nil
 }
+
+// JoinTexts 把多段出站文本拼成一段，便于「正文可能被拆开」的断言。
+//
+// 拆条是概率性的，断言「发出内容包含某段话」时必须按整轮拼接来判，
+// 否则会因为分割点落在那段话中间而假红。
+func JoinTexts(texts []string) string { return strings.Join(texts, "") }
 
 // WaitForSendCount 等待累计发出 n 条，返回全部出站文本（按发送顺序）。
 func (h *Harness) WaitForSendCount(n int, timeout time.Duration) []string {

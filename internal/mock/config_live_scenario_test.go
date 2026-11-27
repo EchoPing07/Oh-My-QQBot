@@ -31,7 +31,7 @@ func TestConfigUpdateAffectsNextTurn(t *testing.T) {
 			cfg.Personality.BehaviorStyle = "第一版风格：喜欢猫"
 		},
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -81,7 +81,7 @@ func TestConfigUpdateAffectsMaxContextSize(t *testing.T) {
 			cfg.Chat.MaxContextSize = 40
 		},
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -118,7 +118,7 @@ func TestConfigUpdateAffectsReplyAt(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		SetupConfig: func(cfg *config.Config) { cfg.Chat.EnableReplyAt = false },
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -180,7 +180,7 @@ func TestConfigUpdateAffectsBanWords(t *testing.T) {
 			cfg.Message.BanWords = nil
 		},
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 

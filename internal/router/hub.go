@@ -51,8 +51,8 @@ type Hub struct {
 	// notifyMu 保护 notifier。SetNotifier 在 WebUI 就绪后调用
 	// （app.go 里 hub 先建、web 后建），而 Dispatch 在网关协程跑，
 	// 两边跨协程，必须加锁。
-	notifyMu  sync.Mutex
-	notifier  MessageNotifier
+	notifyMu sync.Mutex
+	notifier MessageNotifier
 	// cancel 是 Hub 自己的取消函数，Close 时调用。
 	// 不能直接依赖父 ctx：父 ctx 可能永远不会取消（例如整个进程的根 ctx），
 	// 那样 Close 就会永远等下去。
@@ -261,6 +261,7 @@ func (h *Hub) getOrCreate(key domain.SessionKey, sessionID, targetID, accountID 
 		AccountID: accountID,
 		BotName:   h.cfg.Get().Bot.Nickname,
 		Embedding: h.embedding,
+		Emoji:     h.emoji,
 		// 出站落库的通知走 hub 转发（闭包读 hub 的最新 notifier），
 		// 而不是构造时快照：runtime 可能活得很久，期间 WebUI
 		// 随时可能刚建好、刚注入 notifier。
@@ -437,6 +438,25 @@ func (h *Hub) collectIdle() {
 	for _, rt := range toClose {
 		rt.Close()
 		h.log.Info("回收闲置会话", "session", rt.SessionID())
+	}
+}
+
+// CloseSession 关闭并摘除单个会话的 runtime。
+//
+// WebUI 删除会话时调用：只删库里的行不够，活着的 runtime
+// 会在下一条消息到达时把会话行重新 Upsert 回来，
+// 用户看到的就是「删掉的会话又冒出来了」。
+// 摘掉 runtime 后，下一条消息走 getOrCreate 重新建一个全新会话。
+func (h *Hub) CloseSession(sessionID string) {
+	h.mu.Lock()
+	rt, ok := h.runtimes[sessionID]
+	if ok {
+		delete(h.runtimes, sessionID)
+	}
+	h.mu.Unlock()
+	if ok {
+		rt.Close()
+		h.log.Info("关闭会话 runtime", "session", sessionID)
 	}
 }
 

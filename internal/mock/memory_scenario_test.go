@@ -10,6 +10,7 @@ import (
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/mock"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/store"
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/tool"
 )
 
 // fakeEmojiCollector 记录收到的表情包收藏请求。
@@ -40,7 +41,7 @@ func TestQueryMemoryToolIsRegisteredWhenEnabled(t *testing.T) {
 				if !hasTool(req, "query_memory") {
 					t.Errorf("Planner 请求里应包含 query_memory，实际工具：%v", toolNames(req))
 				}
-				return mock.ToolReply("stop", `{}`)
+				return mock.ToolReply("wait", `{}`)
 			},
 		})
 		h.SendMessage("你好", true)
@@ -54,7 +55,7 @@ func TestQueryMemoryToolIsRegisteredWhenEnabled(t *testing.T) {
 				if hasTool(req, "query_memory") {
 					t.Error("关闭后不应暴露 query_memory")
 				}
-				return mock.ToolReply("stop", `{}`)
+				return mock.ToolReply("wait", `{}`)
 			},
 		})
 		h.SendMessage("你好", true)
@@ -62,8 +63,109 @@ func TestQueryMemoryToolIsRegisteredWhenEnabled(t *testing.T) {
 	})
 }
 
+// TestQueryPersonProfileToolRegistration 防「画像工具该出现时没出现 / 不该出现时出现」。
+//
+// query_person_profile 是 1.4.8 新增的工具（参考 query_person_profile.py），
+// 注册条件与画像自动注入共用同一对开关：记忆开关 + 画像开关。
+// 少注册的表现是「模型想查某人的背景却没有工具」，多注册的表现是
+// 「画像关闭了但模型还能查到」—— 两种都不报错。
+func TestQueryPersonProfileToolRegistration(t *testing.T) {
+	t.Run("两个开关都开时可调用", func(t *testing.T) {
+		h := mock.NewHarness(t, mock.HarnessOptions{
+			SetupConfig: func(cfg *config.Config) {
+				cfg.Memory.Enabled = true
+				cfg.Memory.ProfileEnabled = true
+			},
+			Planner: func(req *mock.RecordedRequest, _ int) *mock.Reply {
+				if !hasTool(req, "query_person_profile") {
+					t.Errorf("Planner 请求里应包含 query_person_profile，实际工具：%v", toolNames(req))
+				}
+				return mock.ToolReply("wait", `{}`)
+			},
+		})
+		h.SendMessage("你好", true)
+		h.WaitForLLMCalls(1, 10*time.Second)
+	})
+
+	t.Run("画像关闭时不可见", func(t *testing.T) {
+		h := mock.NewHarness(t, mock.HarnessOptions{
+			SetupConfig: func(cfg *config.Config) {
+				cfg.Memory.Enabled = true
+				cfg.Memory.ProfileEnabled = false
+			},
+			Planner: func(req *mock.RecordedRequest, _ int) *mock.Reply {
+				if hasTool(req, "query_person_profile") {
+					t.Error("画像关闭后不应暴露 query_person_profile")
+				}
+				return mock.ToolReply("wait", `{}`)
+			},
+		})
+		h.SendMessage("你好", true)
+		h.WaitForLLMCalls(1, 10*time.Second)
+	})
+
+	t.Run("记忆关闭时不可见", func(t *testing.T) {
+		h := mock.NewHarness(t, mock.HarnessOptions{
+			SetupConfig: func(cfg *config.Config) {
+				cfg.Memory.Enabled = false
+				cfg.Memory.ProfileEnabled = true
+			},
+			Planner: func(req *mock.RecordedRequest, _ int) *mock.Reply {
+				if hasTool(req, "query_person_profile") {
+					t.Error("记忆关闭后不应暴露 query_person_profile")
+				}
+				return mock.ToolReply("wait", `{}`)
+			},
+		})
+		h.SendMessage("你好", true)
+		h.WaitForLLMCalls(1, 10*time.Second)
+	})
+}
+
+// TestQueryPersonProfileEndToEnd 端到端验证：库里存了画像 → 模型按名字查 → 拿到正文。
+//
+// 这条链路的关键是「按名字反查」：模型看不到 openid，它只知道「小红」。
+func TestQueryPersonProfileEndToEnd(t *testing.T) {
+	var plannerCalls int
+
+	h := mock.NewHarness(t, mock.HarnessOptions{
+		SetupConfig: func(cfg *config.Config) {
+			cfg.Memory.Enabled = true
+			cfg.Memory.ProfileEnabled = true
+		},
+		Planner: func(req *mock.RecordedRequest, _ int) *mock.Reply {
+			plannerCalls++
+			if plannerCalls == 1 {
+				return mock.ToolReply("query_person_profile", `{"person_name":"小红"}`)
+			}
+			if !requestContains(req, "喜欢摄影") {
+				t.Errorf("第二轮请求里没有画像正文，实际请求：%s", dumpText(req))
+			}
+			return mock.ToolReply("wait", `{}`)
+		},
+	})
+
+	// 播种一份画像：本会话（session 为空表示跨会话）。
+	if err := h.DB.Memory().UpsertProfile(context.Background(), &store.PersonProfile{
+		Platform:    "qq",
+		UserID:      "user-1",
+		SessionID:   "",
+		DisplayName: "小红",
+		ProfileText: "## 身份设定\n喜欢摄影",
+		UpdatedAt:   time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("写入画像失败: %v", err)
+	}
+
+	h.SendMessage("小红平时喜欢什么", true)
+	h.WaitForLLMCalls(2, 15*time.Second)
+
+	if plannerCalls < 2 {
+		t.Fatalf("Planner 只调用了 %d 次，期望至少 2（查画像后应再思考一轮）", plannerCalls)
+	}
+}
+
 // TestQueryMemoryReturnsStoredSummary 端到端验证：
-// 库里存了回想 → Planner 调 query_memory → 结果被写回上下文。
 func TestQueryMemoryReturnsStoredSummary(t *testing.T) {
 	var dbRef *store.DB
 	var plannerCalls int
@@ -80,7 +182,7 @@ func TestQueryMemoryReturnsStoredSummary(t *testing.T) {
 			if !requestContains(req, "火锅很好吃") {
 				t.Errorf("第二轮请求里没有记忆内容，请求文本：%s", dumpText(req))
 			}
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -104,21 +206,50 @@ func TestQueryMemoryReturnsStoredSummary(t *testing.T) {
 	}
 }
 
-// TestSendEmojiIsRegisteredWhenEnabled 验证表情包工具按开关注册。
-func TestSendEmojiIsRegisteredWhenEnabled(t *testing.T) {
+// TestAttachEmojiExposedInReplySchema 验证表情包能力按配置暴露给模型。
+//
+// 1.4.8 删掉了独立的 send_emoji / show_emoji_list 工具，表情包能力并入
+// reply 的 `attach_emoji` 参数（reply.py:236-260）。所以「表情包能不能用」
+// 现在的判据不再是「工具表里有没有 send_emoji」，而是
+// 「发给模型的 reply schema 里有没有 attach_emoji」。
+//
+// 这条守的是**模型视角**：工具注册表里有不代表 schema 里暴露了，
+// 而 schema 才是模型实际看到的东西（AGENTS 第 14 条同源问题）。
+func TestAttachEmojiExposedInReplySchema(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		SetupConfig: func(cfg *config.Config) { cfg.Emoji.Enabled = true },
 		Planner: func(req *mock.RecordedRequest, _ int) *mock.Reply {
-			for _, want := range []string{"send_emoji", "show_emoji_list"} {
-				if !hasTool(req, want) {
-					t.Errorf("缺少工具 %s，实际：%v", want, toolNames(req))
+			if !hasTool(req, "reply") {
+				t.Errorf("缺少 reply 工具，实际：%v", toolNames(req))
+			}
+			// send_emoji / show_emoji_list 不该再出现：参考实现已删除。
+			for _, gone := range []string{"send_emoji", "show_emoji_list"} {
+				if hasTool(req, gone) {
+					t.Errorf("工具 %s 应从工具表移除（1.4.8 已删）", gone)
 				}
 			}
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 	h.SendMessage("你好", true)
 	h.WaitForLLMCalls(1, 10*time.Second)
+}
+
+// TestReplySchemaCarriesAttachEmoji 直接断言 schema 内容。
+//
+// 与上一条的区别：上一条走 harness/hub 全链路（证明接线），
+// 这条只看工具自己（证明 schema 定义）。两者都要有 ——
+// 只测工具的话「注册了但没进请求」测不出来，
+// 只测链路的话失败时不知道是 schema 没写还是没接线。
+func TestReplySchemaCarriesAttachEmoji(t *testing.T) {
+	schema := tool.NewReplyTool(true).Schema()
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("reply schema 没有 properties")
+	}
+	if _, ok := props["attach_emoji"]; !ok {
+		t.Error("reply schema 缺少 attach_emoji（1.4.8 的表情包唯一入口）")
+	}
 }
 
 // TestSendEmojiWithEmptyLibraryDoesNotFail 验证「库里没表情」不是错误。
@@ -138,7 +269,7 @@ func TestSendEmojiWithEmptyLibraryDoesNotFail(t *testing.T) {
 			if requestContains(req, "执行出错") {
 				t.Errorf("空库不该产生错误结果：%s", dumpText(req))
 			}
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -153,7 +284,7 @@ func TestEmojiCollectedFromInboundMessage(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Emoji: collector,
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -203,7 +334,7 @@ func TestPlainImageIsNotCollected(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Emoji: collector,
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 

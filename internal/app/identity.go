@@ -19,7 +19,7 @@ func (a *App) watchBotIdentity(filter *chat.Filter) {
 		case <-a.ctx.Done():
 			return
 		case <-ticker.C:
-			id := a.adapter.AccountID()
+			id := a.qqDriver.Adapter().AccountID()
 			if id == "" {
 				continue
 			}

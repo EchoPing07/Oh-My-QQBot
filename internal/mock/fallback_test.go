@@ -28,7 +28,10 @@ func TestQueryMemoryWithoutEmbeddingFallsBackToKeyword(t *testing.T) {
 			}
 			// 第二轮不该出现「未配置 embedding」这类错误让模型困惑。
 			// 关键词检索命中即可。
-			return mock.ToolReply("stop", `{}`)
+			//
+			// 这里用不带 seconds 的 wait 结束本轮：stop 工具已删除，
+			// 「结束本轮」的语义并进了 wait（参考实现 1.4.8）。
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 

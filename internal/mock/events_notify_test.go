@@ -43,7 +43,7 @@ func TestMessageEventsNotifiedEndToEnd(t *testing.T) {
 
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("收到")

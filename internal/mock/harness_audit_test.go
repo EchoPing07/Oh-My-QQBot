@@ -48,7 +48,7 @@ func TestEmbeddingPipelineWired(t *testing.T) {
 				// 查询文本与文档向量用的文本一致，保证假向量余弦 1.0。
 				return mock.ToolReply("query_memory", `{"query":"`+docText+`","mode":"search"}`)
 			}
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 		Replyer: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
 			return mock.TextReply("好")
@@ -108,7 +108,7 @@ func TestEmbeddingPipelineWired(t *testing.T) {
 func TestHarnessFiltersBotOwnMessage(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -140,7 +140,7 @@ func TestPromptsDirOverridesEmbedded(t *testing.T) {
 			if !strings.Contains(req.SystemText(), marker) {
 				t.Errorf("Planner 的 system 提示词没有用磁盘模板（缺少 %q）", marker)
 			}
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 		Replyer: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
 			return mock.TextReply("好")
@@ -160,7 +160,7 @@ func TestForceStreamModelWorks(t *testing.T) {
 			cfg.LLM.Models[0].ForceStream = true
 		},
 		Planner: func(req *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
 			return mock.TextReply("流式回复拼回来了")
@@ -179,7 +179,7 @@ func TestForceStreamModelWorks(t *testing.T) {
 func TestWaitForSendReturnsLatest(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(_ *mock.RecordedRequest, call int) *mock.Reply {
 			if call == 1 {
@@ -218,7 +218,7 @@ func TestImageFormatsTranscodeAndReject(t *testing.T) {
 			cfg.LLM.Models[0].Visual = true
 		},
 		Planner: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
-			return mock.ToolReply("stop", `{}`)
+			return mock.ToolReply("wait", `{}`)
 		},
 		Replyer: func(_ *mock.RecordedRequest, _ int) *mock.Reply {
 			return mock.TextReply("看到了")

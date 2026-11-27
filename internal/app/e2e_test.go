@@ -68,7 +68,7 @@ func TestEndToEndReply(t *testing.T) {
 							"type": "function",
 							"function": {
 								"name": "reply",
-								"arguments": "{\"msg_id\":\"msg-1\",\"reply_reference\":\"小明在打招呼，回一句友好的话\",\"reply_style\":\"简短表达\"}"
+								"arguments": "{\"msg_id\":\"msg-1\",\"chat_anlyze\":\"小明在打招呼，回一句友好的话\",\"reply_style\":\"简短表达\"}"
 							}
 						}]
 					},
@@ -111,6 +111,10 @@ func TestEndToEndReply(t *testing.T) {
 	cfg.LLM.Tasks.Planner.Models = []string{"test-model"}
 	cfg.LLM.Tasks.Replyer.Models = []string{"test-model"}
 	cfg.Web.Enabled = false
+	// 关掉打字延迟：参考公式是「中文 0.3 秒/字」，而「嗨，好久不见呀」
+	// 拆成两条后，第二条要等几秒才发 —— 比断言用的静默窗口长，
+	// 会被误判成「本轮已结束」。
+	cfg.Response.TypingSpeed = 0
 	cfg.Database.Path = t.TempDir() + "/test.db"
 	cfg.Log.Console = false
 	cfg.Log.Dir = ""
@@ -142,17 +146,19 @@ func TestEndToEndReply(t *testing.T) {
 	registry := tool.NewRegistry()
 	registry.MustRegister(tool.NewReplyTool(true))
 	registry.MustRegister(tool.NewWaitTool())
-	registry.MustRegister(tool.NewStopTool())
-
 	// 假发送器，记录发出的内容。
+	// sent 是跨 goroutine 写的：拆条后每条由不同的调用追加，
+	// 而主测试 goroutine 同时在读。不加锁就是数据竞争，
+	// 表现是「偶发少一条」（append 读到旧底层数组）。
 	var sent []string
-	sender := &fakeSender{onSend: func(text string) { sent = append(sent, text) }}
+	sender := &fakeSender{onSend: func(text string) {
+		mu.Lock()
+		sent = append(sent, text)
+		mu.Unlock()
+	}}
 
 	// 过滤器。
-	filter, err := chat.NewFilter(nil, nil, nil)
-	if err != nil {
-		t.Fatalf("创建过滤器失败: %v", err)
-	}
+	filter := chat.NewFilter(nil, nil, nil)
 
 	// Hub。
 	hub := router.NewHub(t.Context(), router.HubOptions{
@@ -205,20 +211,43 @@ func TestEndToEndReply(t *testing.T) {
 		t.Fatalf("应至少调用模型 2 次（Planner + Replyer），实际 %d 次", reqCount)
 	}
 
-	if len(sent) == 0 {
-		t.Fatal("应该发出发送请求")
-	}
-
-	// 验证发出去的内容是 Replyer 的正文，而不是 Planner 的思考。
-	found := false
-	for _, s := range sent {
-		if strings.Contains(s, "好久不见") {
-			found = true
-			break
+	// 等「这一轮真的发完了」再断言（AGENTS 第 216 / 234 条）。
+	//
+	// 回复现在会被**概率性**拆成多条（对齐参考 utils.py:172-353 的合并概率），
+	// 「嗨，好久不见呀」这次发 1 条、下次发 2 条都可能。
+	// 只等到「发了至少一条」就断言，会读到半截结果 ——
+	// 典型现象是「实际发出: [嗨]」这种偶发失败（那段话在第二条里）。
+	//
+	// 判据用静默窗口而不是「发够 N 条」：条数本身就不可预测。
+	{
+		var lastLen int
+		lastGrow := time.Now()
+		settleDeadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(settleDeadline) {
+			mu.Lock()
+			n := len(sent)
+			mu.Unlock()
+			if n != lastLen {
+				lastLen = n
+				lastGrow = time.Now()
+			} else if n > 0 && time.Since(lastGrow) >= 500*time.Millisecond {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	if !found {
-		t.Errorf("发出的内容应含 Replyer 正文，实际发出: %v", sent)
+
+	// 断言「整轮拼起来」含 Replyer 正文，而不是「某一条含」。
+	//
+	// 拆条的切点可能落在那段话中间，按单条断言会假红。
+	joined, _ := collectSent(&mu, sent)
+
+	if joined == "" {
+		t.Fatal("应该发出发送请求")
+	}
+	// 验证发出去的内容是 Replyer 的正文，而不是 Planner 的思考。
+	if !strings.Contains(joined, "好久不见") {
+		t.Errorf("发出的内容应含 Replyer 正文，实际发出: %v", joined)
 	}
 
 	// 验证 Planner 请求里确实带了工具。
@@ -231,14 +260,30 @@ func TestEndToEndReply(t *testing.T) {
 	}
 
 	// 验证工具名。
-	var hasReply bool
+	//
+	// stop 已并入 wait（不填 seconds = 结束本轮，参考实现 1.4.4 起
+	// builtin_tool/ 下没有 stop.py）。这里断言模型实际看到的工具列表里
+	// 有 wait 而没有 stop —— 注册表层面 assemble_test.go 已经守过一次，
+	// 但真正决定模型行为的是发出去的这份 tools 定义，两处都要守。
+	var hasReply, hasWait, hasStop bool
 	for _, tl := range firstReq.Tools {
-		if tl.Function.Name == "reply" {
+		switch tl.Function.Name {
+		case "reply":
 			hasReply = true
+		case "wait":
+			hasWait = true
+		case "stop":
+			hasStop = true
 		}
 	}
 	if !hasReply {
 		t.Error("工具列表里应有 reply")
+	}
+	if !hasWait {
+		t.Error("工具列表里应有 wait：结束本轮要靠它（不填 seconds）")
+	}
+	if hasStop {
+		t.Error("工具列表里不该有 stop：其语义已并入 wait")
 	}
 
 	// 验证 system prompt 里带上了人格。
@@ -297,4 +342,15 @@ func (f *fakeSender) SendSegments(_ context.Context, _, _ string, segments []dom
 		MessageIDs: []string{"sent-1"},
 		RefIdxs:    []string{"REFIDX_sent_1"},
 	}, nil
+}
+
+// collectSent 取出发送记录的副本并拼成一段，便于「整轮」断言。
+//
+// 拆条是概率性的：切点可能落在一段话中间，按单条断言会假红。
+func collectSent(mu *sync.Mutex, sent []string) (string, []string) {
+	mu.Lock()
+	cp := make([]string, len(sent))
+	copy(cp, sent)
+	mu.Unlock()
+	return strings.Join(cp, ""), cp
 }

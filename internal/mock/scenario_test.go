@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/agent"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/config"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/mock"
@@ -18,15 +19,19 @@ func TestBasicReply(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			// 从上下文里找出真实的消息 ID，模拟模型正确引用。
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"小明在打招呼，友好回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"小明在打招呼，友好回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("嗨，好久不见呀")
 		},
 	})
+	// 关打字延迟 + 用静默窗口判本轮结束（AGENTS 第 216 条）：
+	// 「嗨，好久不见呀」含中文逗号，会被**概率性**拆成两条，
+	// 只等第一条就断言「含好久不见」会偶发假红。
+	h.Update(func(c *config.Config) { c.Response.TypingSpeed = 0 })
 
 	h.SendMessage("你好呀", true)
-	text := h.WaitForSend(10 * time.Second)
+	text := mock.JoinTexts(h.WaitForSendSettled(10*time.Second, 500*time.Millisecond))
 
 	if !strings.Contains(text, "好久不见") {
 		t.Errorf("发出的内容 = %q，应包含 Replyer 生成的正文", text)
@@ -47,21 +52,29 @@ func TestBasicReply(t *testing.T) {
 		t.Error("Planner 请求里应有 reply 工具")
 	}
 
-	// 验证 Replyer 收到了 reply_reference。
+	// 验证 Replyer 收到了对话分析。
+	//
+	// 1.4.8 用模板渲染的「对话局面与关键事实：“<chat_anlyze>”」替代了
+	// 我们 1.3.12 时代自加的「【回复信息参考】」标题
+	// （参考 reply_conversation_analysis.prompt）。
 	replyerReqs := h.ReplyerRequests()
 	if len(replyerReqs) == 0 {
 		t.Fatal("应有 Replyer 请求")
 	}
-	if !requestContains(replyerReqs[0], "回复信息参考") {
-		t.Error("Replyer 请求里应包含【回复信息参考】")
+	if !requestContains(replyerReqs[0], "对话局面与关键事实") {
+		t.Error("Replyer 请求里应包含「对话局面与关键事实」块")
 	}
 }
 
-// TestStopNoReply 验证模型选择 stop 时不发消息。
-func TestStopNoReply(t *testing.T) {
+// TestWaitWithoutSecondsNoReply 验证模型选择「结束本轮」时不发消息。
+//
+// 结束本轮的入口是不带 seconds 的 wait（原 stop 工具的语义已并入 wait，
+// 参考实现 1.4.8 已删除 stop.py）。这里断言的是「调用确实发生了、
+// 但没有产生任何出站消息」，与工具名无关。
+func TestWaitWithoutSecondsNoReply(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("stop", "{}")
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 
@@ -70,6 +83,47 @@ func TestStopNoReply(t *testing.T) {
 
 	if n := h.Server().Count(); n == 0 {
 		t.Error("应至少调用一次 Planner")
+	}
+}
+
+// TestDefaultPlannerReplyEndsTurn 守假服务「不传 Planner 时的默认回复」。
+//
+// 默认回复的语义是「想结束这一轮、但不说话」，必须用**不带 seconds 的
+// wait**（原 stop 工具已删除，语义并入 wait）。
+//
+// 为什么不传 Planner 也要有守卫：这条默认分支以前写的是
+// ToolReply("stop", "{}")，而 stop 工具已经不存在了。那种情况下
+// 假服务返回的是一个「工具不存在」的调用，看起来同样是「一轮就停」，
+// 但工具结果是错误，与真实模型的成功路径不是一回事 ——
+// 测试会在「工具执行出错」的基础上继续断言，结论不可信。
+//
+// 判据取「一轮就结束且没有出站」，因为默认回复不该触发任何发送，
+// 也不该空转到 MAX_INTERNAL_ROUNDS。
+func TestDefaultPlannerReplyEndsTurn(t *testing.T) {
+	h := mock.NewHarness(t, mock.HarnessOptions{
+		// 刻意不传 Planner / Replyer，走假服务的默认分支。
+	})
+
+	h.SendMessage("随便说点啥", false)
+	h.WaitForNoSend(2 * time.Second)
+
+	plannerReqs := h.PlannerRequests()
+	if len(plannerReqs) != 1 {
+		t.Fatalf("默认回复应让本轮在一轮内结束，实际 Planner 请求 %d 次", len(plannerReqs))
+	}
+	// 默认回复调的那个工具必须真的存在于工具声明里，
+	// 否则模型（这里是假服务）是在调一个不存在的工具。
+	var defaultTool string
+	for _, tl := range plannerReqs[0].Tools {
+		if tl.Function.Name == "wait" {
+			defaultTool = "wait"
+		}
+		if tl.Function.Name == "stop" {
+			t.Error("工具声明里不应再有 stop")
+		}
+	}
+	if defaultTool != "wait" {
+		t.Fatalf("默认结束本轮的入口应是 wait，实际工具列表：%v", plannerReqs[0].Tools)
 	}
 }
 
@@ -88,17 +142,23 @@ func TestWaitThenReply(t *testing.T) {
 				return mock.ToolReply("wait", `{"seconds":1}`)
 			}
 			// 第二轮：该说话了
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"想清楚了，回应一句"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"想清楚了，回应一句"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("刚想了一下，觉得还是说句话吧")
 		},
 	})
+	// 关掉打字延迟：两条之间要等「单字 1.2 秒」，
+	// 会比静默窗口长，把中间空隙误判成本轮结束。
+	h.Update(func(c *config.Config) { c.Response.TypingSpeed = 0 })
 
 	h.SendMessage("你在吗", true)
 
 	// wait 1 秒 + 第二轮思考，给足时间。
-	text := h.WaitForSend(15 * time.Second)
+	// 用静默窗口判结束并拼整轮：回复「刚想了一下，觉得还是说句话吧」
+	// 含中文逗号，会被概率性拆成两条（AGENTS 第 216 条）。
+	texts := h.WaitForSendSettled(15*time.Second, 300*time.Millisecond)
+	text := mock.JoinTexts(texts)
 	if !strings.Contains(text, "说句话") {
 		t.Errorf("发出内容 = %q", text)
 	}
@@ -121,9 +181,9 @@ func TestMultiTurnToolLoop(t *testing.T) {
 				return mock.ToolReply("nonexistent_tool", `{}`)
 			case 2:
 				// 再来一轮，这次正常回复
-				return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"道歉并回应"}`)
+				return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"道歉并回应"}`)
 			}
-			return mock.ToolReply("stop", "{}")
+			return mock.ToolReply("wait", `{}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("不好意思刚才走神了")
@@ -158,7 +218,7 @@ func TestContextRestoredFromDB(t *testing.T) {
 	h1 := mock.NewHarness(t, mock.HarnessOptions{
 		DBPath: dbPath,
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("stop", "{}")
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 	h1.SendMessage("第一句话", false)
@@ -176,7 +236,7 @@ func TestContextRestoredFromDB(t *testing.T) {
 	h2 := mock.NewHarness(t, mock.HarnessOptions{
 		DBPath: dbPath,
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("记得你刚才说过话")
@@ -212,7 +272,7 @@ func TestPrivateMessageTriggers(t *testing.T) {
 		TalkValue:        mock.Float(1.0),
 		PrivateTalkValue: mock.Float(1.0),
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("私聊我必回")
@@ -232,7 +292,7 @@ func TestQuietTalkValue(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		TalkValue: mock.Float(0),
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"m1","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"m1","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("不该出现")
@@ -243,15 +303,15 @@ func TestQuietTalkValue(t *testing.T) {
 	h.WaitForNoSend(3 * time.Second)
 }
 
-// TestReplyReferenceNotBody 验证 reply_reference 不是正文。
+// TestReplyReferenceNotBody 验证 chat_anlyze 不是正文。
 //
 // 这是两段式的核心：Planner 只给方向，正文由 Replyer 生成。
-// 如果 Planner 直接把话写进 reply_reference，Replyer 还是应该重新生成。
+// 如果 Planner 直接把话写进 chat_anlyze，Replyer 还是应该重新生成。
 func TestReplyReferenceNotBody(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			// 故意把「像是正文」的东西塞进 reply_reference
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"直接说快跑"}`)
+			// 故意把「像是正文」的东西塞进 chat_anlyze
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"直接说快跑"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			// Replyer 应该按人格重新措辞
@@ -263,7 +323,7 @@ func TestReplyReferenceNotBody(t *testing.T) {
 	text := h.WaitForSend(10 * time.Second)
 
 	if strings.Contains(text, "快跑") {
-		t.Error("发出的应来自 Replyer 而不是 Planner 的 reply_reference")
+		t.Error("发出的应来自 Replyer 而不是 Planner 的 chat_anlyze")
 	}
 	if !strings.Contains(text, "别了") {
 		t.Errorf("应使用 Replyer 生成的内容，实际: %q", text)
@@ -276,7 +336,7 @@ func TestSplitLongReply(t *testing.T) {
 
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"说很多","reply_style":"长回复"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"说很多","reply_style":"长回复"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply(longReply)
@@ -285,6 +345,11 @@ func TestSplitLongReply(t *testing.T) {
 	h.Update(func(c *config.Config) {
 		c.Response.MaxSplitNum = 3
 		c.Response.TypingSpeed = 0 // 测试里不要延迟
+		// MaxSentenceNum 的语义是「分割后段数超过它就放弃分割」
+		// （对齐参考 utils.py:488-493 的总量阈值，不是单条句数）。
+		// 这段文本有 40 句，默认 8 会直接触发兜底回复，
+		// 所以这里调大，专测「能拆成多条」这条路径。
+		c.Response.MaxSentenceNum = 100
 	})
 
 	h.SendMessage("讲点长的", true)
@@ -314,7 +379,7 @@ func TestToolErrorDoesNotCrash(t *testing.T) {
 			if call == 1 {
 				return mock.ToolReply("bogus", `{"x":1}`)
 			}
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("还在")
@@ -361,7 +426,7 @@ func TestLLMErrorHandling(t *testing.T) {
 func TestReplyerRequestHasNoPlannerReminder(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("好")
@@ -401,7 +466,7 @@ func TestReplyerRequestHasNoPlannerReminder(t *testing.T) {
 func TestBotHistoryIsAssistantForReplyer(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call_ int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call_ int) *mock.Reply {
 			return mock.TextReply("第一句回复")
@@ -444,16 +509,26 @@ func TestBotHistoryIsAssistantForReplyer(t *testing.T) {
 func TestReplyerInstructionEchoNeverSent(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			// 原样复现线上截到的输出形态。
 			return mock.TextReply("不调用工具，直接回就行。\n\n行，那这锅巴我就踏实收着了")
 		},
 	})
+	// 关掉打字延迟：真机上两条之间要等「单字 1.2 秒」，
+	// 会比本测试的静默窗口还长，导致把中间空隙误判成「本轮结束」。
+	h.Update(func(c *config.Config) { c.Response.TypingSpeed = 0 })
 
 	h.SendMessage("锅巴归你了", true)
-	text := h.WaitForSend(10 * time.Second)
+	// 用「静默窗口」判本轮结束，再拼整轮判正文（AGENTS 第 216 条）。
+	// 拆条是概率性的：同一段回复这次 1 条、下次 2 条都可能，
+	// 只等第一条就断言必然偶发假红。
+	//
+	// 前提：关掉打字延迟。否则两条之间的真实间隔等于「单字 1.2 秒」，
+	// 比静默窗口还长，会被误判成本轮已结束。
+	texts := h.WaitForSendSettled(10*time.Second, 500*time.Millisecond)
+	text := mock.JoinTexts(texts)
 
 	if strings.Contains(text, "不调用工具") {
 		t.Errorf("指令回声被发出去了：%q", text)
@@ -490,6 +565,23 @@ func extractMsgID(t *testing.T, req *mock.RecordedRequest) string {
 	return "unknown"
 }
 
+// extractMsgIDFromJSON 从 JSON payload 里取 msg_id。
+//
+// 动作判断器的请求是 `{"recent_chat":["<message msg_id=\"…\">…"], …}` ——
+// 里面的引号被转义成 \"，所以 extractMsgID 的 `msg_id="` 标记匹配不到。
+// 先把 \" 还原成 " 再走同一套提取。
+func extractMsgIDFromJSON(t *testing.T, req *mock.RecordedRequest) string {
+	t.Helper()
+	unescaped := &mock.RecordedRequest{Messages: make([]mock.Message, 0, len(req.Messages))}
+	for _, m := range req.Messages {
+		unescaped.Messages = append(unescaped.Messages, mock.Message{
+			Role:    m.Role,
+			Content: strings.ReplaceAll(m.ContentText(), `\"`, `"`),
+		})
+	}
+	return extractMsgID(t, unescaped)
+}
+
 // requestContains 判断请求里是否有消息包含某段文本。
 func requestContains(req *mock.RecordedRequest, needle string) bool {
 	for _, m := range req.Messages {
@@ -511,7 +603,7 @@ func TestAttachAtSendsAtSegment(t *testing.T) {
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			// 先确认上下文里拿得到 msg_id，再把它同时填进 msg_id 与 attach_at。
 			id := extractMsgID(t, req)
-			return mock.ToolReply("reply", `{"msg_id":"`+id+`","reply_reference":"回应小明","attach_at":["`+id+`"]}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+id+`","chat_anlyze":"回应小明","attach_at":["`+id+`"]}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("在的")
@@ -539,7 +631,7 @@ func TestAttachAtSendsAtSegment(t *testing.T) {
 func TestAttachAtWithUnknownMsgIDDoesNotFail(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应","attach_at":["不存在的id"]}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应","attach_at":["不存在的id"]}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("嗯")
@@ -563,7 +655,7 @@ func TestAttachPicSendsImage(t *testing.T) {
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			id := extractMsgID(t, req)
 			return mock.ToolReply("reply",
-				`{"msg_id":"`+id+`","reply_reference":"回应图片","attach_pic":[{"msg_id":"`+id+`","index":0}]}`)
+				`{"msg_id":"`+id+`","chat_anlyze":"回应图片","attach_pic":[{"msg_id":"`+id+`","index":0}]}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("这图有意思")
@@ -598,7 +690,7 @@ func TestAttachPicSendsImage(t *testing.T) {
 func TestQuoteFrequencyNeverDisablesQuote(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("好")
@@ -625,7 +717,7 @@ func TestQuoteFrequencyNeverDisablesQuote(t *testing.T) {
 func TestQuoteFrequencyOftenQuotesFirstSegmentOnly(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			// 故意给一句会被切成多条的长回复。
@@ -671,7 +763,7 @@ func TestQuoteFrequencyOftenQuotesFirstSegmentOnly(t *testing.T) {
 func TestReasoningRecordsPersisted(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("好的")
@@ -715,7 +807,7 @@ func TestReasoningRecordsPersisted(t *testing.T) {
 	if r.Response == "" {
 		t.Error("response 为空，无法重放")
 	}
-	if !strings.Contains(r.Response, "reply_reference") {
+	if !strings.Contains(r.Response, "chat_anlyze") {
 		t.Errorf("response 里应包含模型给出的工具调用，实际: %.200s", r.Response)
 	}
 	if r.TurnID == "" {
@@ -754,7 +846,8 @@ func firstSessionID(t *testing.T, h *mock.Harness) string {
 func TestVisualModelReceivesImage(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("stop", `{"reason":"只是想看看"}`)
+			// 不带 seconds 的 wait = 结束本轮（原 stop 语义）。
+			return mock.ToolReply("wait", `{}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("嗯")
@@ -791,7 +884,8 @@ func TestVisualModelReceivesImage(t *testing.T) {
 func TestTextModelDoesNotReceiveImage(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("stop", `{"reason":"看看"}`)
+			// 不带 seconds 的 wait = 结束本轮（原 stop 语义）。
+			return mock.ToolReply("wait", `{}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("嗯")
@@ -832,7 +926,7 @@ func TestQuoteCounterRestoredFromDB(t *testing.T) {
 	h1 := mock.NewHarness(t, mock.HarnessOptions{
 		DBPath: dbPath,
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("stop", "{}")
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 	h1.SendMessage("第一句", false)
@@ -849,7 +943,7 @@ func TestQuoteCounterRestoredFromDB(t *testing.T) {
 	h2 := mock.NewHarness(t, mock.HarnessOptions{
 		DBPath: dbPath,
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("stop", "{}")
+			return mock.ToolReply("wait", `{}`)
 		},
 	})
 	// 触发一次投递，让 runtime 被创建（创建时才会 restoreRecentContext）。
@@ -900,7 +994,7 @@ func TestOutboundReplyIsStored(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		DBPath: dbPath,
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("木木说过这句话")
@@ -952,7 +1046,7 @@ func TestOutboundReplyIsStored(t *testing.T) {
 	h2 := mock.NewHarness(t, mock.HarnessOptions{
 		DBPath: dbPath,
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("嗯")
@@ -993,7 +1087,7 @@ func TestOutboundReplyIsStored(t *testing.T) {
 func TestQuotedMessageReachesPlanner(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应引用"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应引用"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("那确实")
@@ -1009,17 +1103,24 @@ func TestQuotedMessageReachesPlanner(t *testing.T) {
 	}
 
 	var sawQuoteAttr, sawQuotedBody bool
+	// 引用目标是长 ID（REFIDX_ 形态），展示给模型时会被缩成别名
+	// （见 agent/alias.go，对齐参考实现 message_id_alias.py）。
+	// 所以这里按别名断言，同时确认原始长 ID 没泄漏。
+	wantQuote := `quote="` + agent.DisplayMessageID("REFIDX_quoted_target") + `"`
 	for _, m := range plannerReqs[0].Messages {
 		text := m.ContentText()
-		if strings.Contains(text, `quote="REFIDX_quoted_target"`) {
+		if strings.Contains(text, wantQuote) {
 			sawQuoteAttr = true
+		}
+		if strings.Contains(text, "REFIDX_quoted_target") {
+			t.Errorf("Planner 上下文泄漏了原始长引用 ID：%q", text)
 		}
 		if strings.Contains(text, "[回复了小红的消息: 今晚加班]") {
 			sawQuotedBody = true
 		}
 	}
 	if !sawQuoteAttr {
-		t.Error("Planner 上下文里应有 quote 属性（引用关系）")
+		t.Errorf("Planner 上下文里应有 quote 属性（期望 %s）", wantQuote)
 	}
 	if !sawQuotedBody {
 		t.Error("Planner 上下文里应有被引用正文")
@@ -1041,7 +1142,7 @@ func TestQuotedMessageReachesPlanner(t *testing.T) {
 func TestQuotedOnlyMessageStillReachesPlanner(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应纯引用"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应纯引用"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("看到了")
@@ -1081,7 +1182,7 @@ func TestQuotedOnlyMessageStillReachesPlanner(t *testing.T) {
 func TestOutboundQuoteIsSent(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("好")
@@ -1144,9 +1245,9 @@ func TestQuoteOnSelfMessageUsesOwnRefIdx(t *testing.T) {
 			calls++
 			// 第二轮起：引用木木自己之前说过的那句。
 			if target != "" {
-				return mock.ToolReply("reply", `{"msg_id":"`+target+`","reply_reference":"认可自己刚才说的"}`)
+				return mock.ToolReply("reply", `{"msg_id":"`+target+`","chat_anlyze":"认可自己刚才说的"}`)
 			}
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"先回一句"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"先回一句"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("好")
@@ -1232,7 +1333,7 @@ func outboundStored(h *mock.Harness, messageID string) bool {
 func TestWebUIDialogEndToEnd(t *testing.T) {
 	h := mock.NewHarness(t, mock.HarnessOptions{
 		Planner: func(req *mock.RecordedRequest, call int) *mock.Reply {
-			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","reply_reference":"网页里的回应"}`)
+			return mock.ToolReply("reply", `{"msg_id":"`+extractMsgID(t, req)+`","chat_anlyze":"网页里的回应"}`)
 		},
 		Replyer: func(req *mock.RecordedRequest, call int) *mock.Reply {
 			return mock.TextReply("这是网页窗口里的回复")
