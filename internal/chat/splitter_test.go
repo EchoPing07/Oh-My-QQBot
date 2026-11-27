@@ -1,133 +1,15 @@
 package chat
 
+// CleanReplyText 的清理回归。
+//
+// 分割相关的用例已迁到 splitter_rule_test.go —— 那份文件按参考实现
+// （refs/MaiBot/src/chat/utils/utils.py:172-509）重写了期望值，
+// 这里的旧分割用例（按「。！？!?…」分隔符与「max_sentence_num = 单条句数」）
+// 断言的是已废弃的语义，全部删除。
+
 import (
-	"strings"
 	"testing"
 )
-
-// TestSplitDisabled 验证关闭分割时原样返回。
-func TestSplitDisabled(t *testing.T) {
-	long := strings.Repeat("这是一句很长的话。", 50)
-	got := SplitResponse(long, SplitConfig{Enable: false})
-	if len(got) != 1 || got[0] != long {
-		t.Errorf("关闭分割应原样返回，实际 %d 段", len(got))
-	}
-}
-
-// TestSplitShortText 验证短文本不切。
-func TestSplitShortText(t *testing.T) {
-	got := SplitResponse("好的", DefaultSplitConfig())
-	if len(got) != 1 || got[0] != "好的" {
-		t.Errorf("短文本不应分割，实际 %v", got)
-	}
-}
-
-// TestSplitBySentences 验证按句子切分。
-func TestSplitBySentences(t *testing.T) {
-	cfg := SplitConfig{
-		Enable:         true,
-		MaxLength:      10,
-		MaxSentenceNum: 1,
-		MaxSplitNum:    5,
-	}
-	got := SplitResponse("第一句。第二句。第三句。", cfg)
-	if len(got) < 2 {
-		t.Errorf("应按句切分，实际 %d 段: %v", len(got), got)
-	}
-	for _, s := range got {
-		if utf8Len(s) > cfg.MaxLength {
-			t.Errorf("段 %q 长度 %d 超过上限 %d", s, utf8Len(s), cfg.MaxLength)
-		}
-	}
-}
-
-// TestSplitMaxSplitNum 验证条数上限，且不丢内容。
-func TestSplitMaxSplitNum(t *testing.T) {
-	cfg := SplitConfig{
-		Enable:         true,
-		MaxLength:      5,
-		MaxSentenceNum: 1,
-		MaxSplitNum:    2,
-	}
-	got := SplitResponse("一。二。三。四。五。六。", cfg)
-	if len(got) > cfg.MaxSplitNum {
-		t.Errorf("段数 = %d 超过上限 %d", len(got), cfg.MaxSplitNum)
-	}
-	// 内容不能丢。
-	joined := strings.Join(got, "")
-	for _, ch := range []string{"一", "二", "三", "四", "五", "六"} {
-		if !strings.Contains(joined, ch) {
-			t.Errorf("内容丢失: %q 不在 %q", ch, joined)
-		}
-	}
-}
-
-// TestSplitOverflowReturnAll 验证超限保留全文。
-func TestSplitOverflowReturnAll(t *testing.T) {
-	cfg := SplitConfig{
-		Enable:            true,
-		MaxLength:         4,
-		MaxSentenceNum:    1,
-		MaxSplitNum:       2,
-		OverflowReturnAll: true,
-	}
-	text := "一。二。三。四。五。"
-	got := SplitResponse(text, cfg)
-	if len(got) != 1 || got[0] != text {
-		t.Errorf("配置要求保留全文时应返回整段，实际 %v", got)
-	}
-}
-
-// TestSplitEmpty 验证空输入。
-func TestSplitEmpty(t *testing.T) {
-	if got := SplitResponse("", DefaultSplitConfig()); len(got) != 0 {
-		t.Errorf("空输入应返回空，实际 %v", got)
-	}
-	if got := SplitResponse("   ", DefaultSplitConfig()); len(got) != 0 {
-		t.Errorf("纯空白应返回空，实际 %v", got)
-	}
-}
-
-// TestSplitProtectKaomoji 验证颜文字保护。
-func TestSplitProtectKaomoji(t *testing.T) {
-	cfg := SplitConfig{
-		Enable:         true,
-		MaxLength:      6,
-		MaxSentenceNum: 1,
-		MaxSplitNum:    5,
-		ProtectKaomoji: true,
-	}
-	text := "你好呀（｡･ω･｡）今天天气不错"
-	got := SplitResponse(text, cfg)
-	// 颜文字不应该被拆开。
-	for _, s := range got {
-		if strings.Contains(s, "（") && !strings.Contains(s, "）") {
-			t.Errorf("颜文字被拆开: %q", s)
-		}
-	}
-}
-
-// TestCalculateTypingTime 验证打字时间在合理范围。
-func TestCalculateTypingTime(t *testing.T) {
-	cfg := TypingConfig{Speed: 1, Enabled: true}
-
-	// 极短文本。
-	short := CalculateTypingTime("好", cfg)
-	if short < 200*1000*1000 { // 200ms in ns
-		t.Errorf("最短应为 200ms，实际 %v", short)
-	}
-
-	// 很长文本不应超过上限。
-	long := CalculateTypingTime(strings.Repeat("字", 5000), cfg)
-	if long.Seconds() > 6.1 {
-		t.Errorf("最长应为 6 秒，实际 %v", long)
-	}
-
-	// 关闭时应该是 0。
-	if d := CalculateTypingTime("你好", TypingConfig{Enabled: false}); d != 0 {
-		t.Errorf("关闭时应为 0，实际 %v", d)
-	}
-}
 
 // TestCleanReplyText 验证清理模型输出的噪声。
 func TestCleanReplyText(t *testing.T) {

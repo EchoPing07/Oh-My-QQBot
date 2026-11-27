@@ -13,10 +13,7 @@ import (
 
 // TestFilterSelfMessage 守的是自身消息识别的两条路径。
 func TestFilterSelfMessage(t *testing.T) {
-	f, err := NewFilter(nil, nil, nil)
-	if err != nil {
-		t.Fatalf("NewFilter 失败: %v", err)
-	}
+	f := NewFilter(nil, nil, nil)
 	f.SetBotIDs([]string{"bot-1"})
 
 	cases := []struct {
@@ -54,10 +51,7 @@ func TestFilterSelfMessage(t *testing.T) {
 
 // TestFilterBanWordsAndWhitelist 守的是禁用词与群白名单。
 func TestFilterBanWordsAndWhitelist(t *testing.T) {
-	f, err := NewFilter([]string{"敏感词"}, []string{`(?i)spam\d+`}, []string{"g-allowed"})
-	if err != nil {
-		t.Fatalf("NewFilter 失败: %v", err)
-	}
+	f := NewFilter([]string{"敏感词"}, []string{`(?i)spam\d+`}, []string{"g-allowed"})
 
 	if reason := f.BanReason(&domain.Message{IsGroup: true, GroupID: "g-allowed", PlainText: "正常聊天"}); reason != "" {
 		t.Errorf("白名单群里的正常消息被拦: %q", reason)
@@ -70,5 +64,28 @@ func TestFilterBanWordsAndWhitelist(t *testing.T) {
 	}
 	if reason := f.BanReason(&domain.Message{IsGroup: true, GroupID: "g-allowed", PlainText: "SPAM123"}); reason == "" {
 		t.Error("正则禁用模式应被拦")
+	}
+}
+
+// TestFilterDropsOtherBot 守「别的机器人消息被过滤」。
+//
+// 这是防止两个机器人互相刷屏的最后一道闸。
+func TestFilterDropsOtherBot(t *testing.T) {
+	f := NewFilter(nil, nil, nil)
+
+	msg := &domain.Message{
+		ID:        "m1",
+		UserID:    "B2",
+		PlainText: "我是另一个机器人",
+		IsBot:     true,
+	}
+	if reason := f.BanReason(msg); reason != "其它机器人消息" {
+		t.Errorf("应过滤其它机器人消息，实际 reason = %q", reason)
+	}
+
+	// 真人照常放行。
+	human := &domain.Message{ID: "m2", UserID: "U1", PlainText: "我是真人"}
+	if reason := f.BanReason(human); reason != "" {
+		t.Errorf("真人消息不该被过滤，实际 reason = %q", reason)
 	}
 }

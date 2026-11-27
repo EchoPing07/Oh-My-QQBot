@@ -24,13 +24,13 @@ type Filter struct {
 }
 
 // NewFilter 创建过滤器。
-func NewFilter(banWords, banRegexes, groupWhitelist []string) (*Filter, error) {
+func NewFilter(banWords, banRegexes, groupWhitelist []string) *Filter {
 	f := &Filter{
 		groupWhitelist: make(map[string]struct{}),
 		botIDs:         make(map[string]struct{}),
 	}
 	f.Update(banWords, banRegexes, groupWhitelist)
-	return f, nil
+	return f
 }
 
 // Update 更新过滤规则。
@@ -83,6 +83,18 @@ func (f *Filter) BanReason(m *domain.Message) string {
 	// 机器人账号可能还没从 READY 回填。
 	if m.IsFromBot(f.botIDs) {
 		return "自身消息"
+	}
+
+	// 别的机器人发的消息也不处理。
+	//
+	// 全量群模式下群里可能有别的机器人。不过滤的后果不是「偶尔多回一句」，
+	// 而是**两个机器人互相回下去**：A 看见 B 的消息判断该回，B 看见 A 的
+	// 消息也判断该回，双方都不知道对方是机器人。
+	//
+	// 注意这个判断必须放在白名单/屏蔽词之前：它是「消息来源不可信」
+	// 而不是「内容违规」，先拦掉能省下后面所有检查。
+	if m.IsBot {
+		return "其它机器人消息"
 	}
 
 	// 群白名单。

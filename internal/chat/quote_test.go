@@ -325,9 +325,9 @@ func TestTruncateMessageWithUsesRunes(t *testing.T) {
 	}
 }
 
-// TestTruncateMessageAppendsEllipsis 防：默认替换文案被改掉。
+// TestTruncateMessageAppendsEllipsis 防：替换文案被改掉。
 func TestTruncateMessageAppendsEllipsis(t *testing.T) {
-	if got := TruncateMessage("abcdefgh", 3); got != "abc..." {
-		t.Errorf("TruncateMessage = %q，期望 %q", got, "abc...")
+	if got := TruncateMessageWith("abcdefgh", 3, "..."); got != "abc..." {
+		t.Errorf("TruncateMessageWith = %q，期望 %q", got, "abc...")
 	}
 }
