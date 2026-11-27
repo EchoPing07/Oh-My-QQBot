@@ -612,3 +612,48 @@ func keysOf(m map[string]json.RawMessage) []string {
 	}
 	return out
 }
+
+// TestClosedDBGivesActionableError 守「库被关闭时错误文案能指导操作」。
+//
+// 背景：数据导入（store.ReplaceFrom）会关掉连接池并换掉主库文件，
+// 这个进程里的库从此是关闭态，必须重启才能重新打开。
+// 如果只返回驱动原话 `sql: database is closed`，
+// 用户在界面上完全联想不到「我该点重启」——
+// 而导入的成功提示又写着「已写入」，两句话互相矛盾。
+//
+// 断言三件事：
+//  1. 仍报 500（这是内部故障，不是「稍后重试」）；
+//  2. 文案里出现「重启」，页面能直接展示；
+//  3. 带 restart 标记，前端据此弹重启按钮。
+func TestClosedDBGivesActionableError(t *testing.T) {
+	env := newTestEnv(t, envOptions{})
+	env.loginOK()
+
+	if err := env.db.Close(); err != nil {
+		t.Fatalf("关闭测试数据库失败: %v", err)
+	}
+
+	resp, body := env.do(http.MethodGet, "/api/sessions", "")
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("状态码 = %d，期望 500，body=%s", resp.StatusCode, body)
+	}
+	for _, want := range []string{"重启", "restart"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("响应里应包含 %q，实际 body=%s", want, body)
+		}
+	}
+	// 不该把驱动层原话直接抛给用户 —— 那句话对操作毫无指导意义。
+	if strings.Contains(string(body), "database is closed") {
+		t.Errorf("不应把驱动原话透给前端，body=%s", body)
+	}
+
+	// 不读库的接口必须照常工作，否则用户连重启按钮都点不到。
+	//
+	// /api/status 不在此列：它要报「消息总数」，断库时如实报 500 是**正确的**
+	// （AGENTS 第 28 条：断库静默显示 0 看起来像新装的机器人）。
+	// 这里只断言它报的是故障而不是「一切正常」。
+	r2, b2 := env.do(http.MethodGet, "/api/status", "")
+	if r2.StatusCode != http.StatusInternalServerError {
+		t.Errorf("/api/status 断库时应如实报 500，实际 %d，body=%s", r2.StatusCode, b2)
+	}
+}

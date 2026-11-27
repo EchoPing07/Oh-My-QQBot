@@ -75,12 +75,12 @@ func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
 
 	msgID := "webui-" + time.Now().Format("20060102150405") + "-" + randomHex(4)
 	msg := &domain.Message{
-		ID:         msgID,
-		Platform:   domain.PlatformWebUI,
-		MessageID:  msgID,
-		UserID:     domain.WebUITargetID,
-		UserName:   req.UserName,
-		IsGroup:    false,
+		ID:        msgID,
+		Platform:  domain.PlatformWebUI,
+		MessageID: msgID,
+		UserID:    domain.WebUITargetID,
+		UserName:  req.UserName,
+		IsGroup:   false,
 		// 对齐 MaiBot 的 is_at_bot=True：网页消息总是视为 @ 了机器人，
 		// 保证走「强制触发」而不是被 talk_value 概率拦下。
 		IsAt:       true,

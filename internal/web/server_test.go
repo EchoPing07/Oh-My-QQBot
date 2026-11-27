@@ -5,9 +5,9 @@ package web
 // 全部基于 httptest.NewServer，不调用 Server.Start，因此不占用真实端口。
 
 import (
-	"github.com/ohmyqqbot/oh-my-qqbot/internal/config"
 	"bufio"
 	"context"
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/config"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -393,9 +393,8 @@ func TestLogsStreamRequiresAuth(t *testing.T) {
 	}
 }
 
-// TestClientIPAndTrimPrefix 防：这两个被多处复用的小工具改写后
-// 日志里的 IP 变成 host:port、或者路由前缀处理错位。
-func TestClientIPAndTrimPrefix(t *testing.T) {
+// TestClientIP 防：这个小工具改写后日志里的 IP 变成 host:port。
+func TestClientIP(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 
 	req.RemoteAddr = "192.0.2.10:5678"
@@ -407,19 +406,6 @@ func TestClientIPAndTrimPrefix(t *testing.T) {
 	req.RemoteAddr = "192.0.2.11"
 	if got := clientIP(req); got != "192.0.2.11" {
 		t.Errorf("clientIP(%q) = %q，期望原样返回", req.RemoteAddr, got)
-	}
-
-	// 实际语义是剥掉 "/api/" 前缀（不是原样返回）。
-	cases := map[string]string{
-		"/api/status": "status",
-		"/api/usage":  "usage",
-		"status":      "status",
-		"":            "",
-	}
-	for in, want := range cases {
-		if got := TrimPrefix(in); got != want {
-			t.Errorf("TrimPrefix(%q) = %q，期望 %q", in, got, want)
-		}
 	}
 }
 

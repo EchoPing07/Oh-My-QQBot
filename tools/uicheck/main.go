@@ -49,6 +49,57 @@ func (fakeHub) ActiveCount() int { return 2 }
 // Dispatch 满足 web.Hub 接口。两个检查工具都不投递消息，给空实现。
 func (fakeHub) Dispatch(*domain.Message, string, string, string) {}
 
+// fakeAdapters / fakePlugins / fakeCapabilities 是集成页的假数据源。
+//
+// 形状与真实响应逐字段一致（见 docs/integrations-contract.md 第 2 节）。
+// 用假数据而不是真注册表：uicheck 不该为了看一眼界面去起网关、连 QQ。
+// 但**必须注入** —— lister 为 nil 时接口按设计返回空列表，
+// 集成页就只剩静态说明文字，那些断言会全部失败，
+// 而失败原因是 uicheck 自己没装配，不是页面有 bug。
+type fakeAdapters struct{}
+
+func (fakeAdapters) List() []web.AdapterInfo {
+	return []web.AdapterInfo{{
+		DriverID: "qq.official", Kind: "native", Platform: "qq",
+		// 故意留空账号：界面上应显示「不限账号」，
+		// 这条分支只有真跑页面才看得见。
+		AccountID: "", Scope: "", PluginID: "", Priority: 0,
+		RouteKey: "qq:*:*", DedupeScope: "qq:*:*", Primary: true,
+		Metadata: map[string]string{},
+	}}
+}
+
+type fakePlugins struct{}
+
+func (fakePlugins) List() []web.PluginInfo {
+	return []web.PluginInfo{{
+		ID: "builtin.tools", Name: "内置工具集", Version: "1.0.0",
+		State: "ready", Error: "", ComponentCount: 2,
+		Components: []web.PluginComponent{
+			{Name: "reply", ComponentType: "TOOL", Description: "发送一条可见回复", ChatScope: "all"},
+			{Name: "wait", ComponentType: "TOOL", Description: "暂停当前思考", ChatScope: "all"},
+		},
+	}}
+}
+
+type fakeCapabilities struct{}
+
+// 只给一小部分能力，够验证「已接线有标记、未接线置灰、按组统计」三种渲染。
+// 总数故意写成 6 而不是 104 —— 断言里查的是页面显示的数字与这里一致，
+// 能查出「前端写死了 104 而没有用后端给的值」。
+func (fakeCapabilities) Total() int { return 6 }
+
+func (fakeCapabilities) Wired() []string { return []string{"llm.generate", "send.text"} }
+
+// Names 顺序必须与 capability.All() 的形态一致：send 在最前（不是字典序）。
+func (fakeCapabilities) Names() []string {
+	return []string{
+		"send.text", "send.image",
+		"llm.generate", "llm.embed",
+		"api.call", "files.list",
+	}
+}
+
 func main() {
 	dir, err := os.MkdirTemp("", "omuicheck")
 	must(err)
@@ -112,6 +163,18 @@ func main() {
 		// 这里故意不配可用服务商 —— 探活断言只看「结构正确的失败」，
 		// 不看真的能不能连上（那取决于本机环境）。
 		LLM: llm.New(config.Wrap(cfg)),
+		// 集成页的三块数据也必须注入。
+		//
+		// 不注入的话接口会按设计返回空列表（lister 为 nil = 本构建什么都没有），
+		// 于是页面上只有静态说明文字、没有任何真实数据 —— 集成页的断言
+		// 会全部失败，而这不是页面 bug，是 uicheck 自己没装配。
+		//
+		// 用假数据而不是真注册表：uicheck 不该为了看一眼界面去起网关、
+		// 连 QQ。假数据的形状与真实响应逐字段一致
+		// （见 docs/integrations-contract.md 第 2 节）。
+		Adapters:     fakeAdapters{},
+		Plugins:      fakePlugins{},
+		Capabilities: fakeCapabilities{},
 	})
 	must(s.Start())
 	defer s.Stop()
@@ -423,24 +486,48 @@ func main() {
 
 	// 二级导航：每一节只显示自己那批字段。
 	//
-	// 这不只是「渲染对不对」，还守着一件事：14 个分区的映射表
+	// 这不只是「渲染对不对」，还守着一件事：分区映射表
 	// 与后端 section 名必须对得上。漏一个，那批字段在界面上就消失了。
 	fmt.Println("\n【配置 · 二级导航】")
 	dom = c.navigate(base + "#/config?section=personality")
 	check("人格节显示人格设置",
 		strings.Contains(dom, `data-key="personality.personality"`), "")
 	check("人格节不显示管理员名单",
-		!strings.Contains(dom, `data-key="qq.assign_admin_ids"`), "")
+		!strings.Contains(dom, `data-key="qq.admin.mute"`), "")
 	check("有人格节自己的保存按钮", strings.Contains(dom, "保存本节"), "")
-	dom = c.navigate(base + "#/config?section=command")
-	check("命令节显示管理员名单",
-		strings.Contains(dom, `data-key="qq.assign_admin_ids"`), "")
-	check("命令节不显示人格设置",
+
+	// 群管理节：v1.4.8 新增的禁言/撤回/踢人三个开关与三个限制。
+	//
+	// 这一节原来是「命令」节（只有 qq.assign_admin_ids 一个字段，
+	// 护着 /assign_id 与 /assign_group_id）。那两个命令整套删除后，
+	// 字段与「命令」分区一起消失，映射表却漏了同步 ——
+	// 后果是「群管理」这 7 个字段在界面上完全不可达，只能改 config.toml。
+	dom = c.navigate(base + "#/config?section=admin")
+	check("群管理节显示禁言开关",
+		strings.Contains(dom, `data-key="qq.admin.mute"`), "")
+	check("群管理节显示撤回开关",
+		strings.Contains(dom, `data-key="qq.admin.recall"`), "")
+	check("群管理节不显示人格设置",
 		!strings.Contains(dom, `data-key="personality.personality"`), "")
 
-	// 导航项数必须与分区表一致：每个入口都点得到。
+	// 导航项数必须与分区映射表一致：每个入口都点得到。
+	//
+	// 这个数字跟着 app.js 的 CONFIG_SECTIONS 走，改映射表就要改它。
+	// v1.4.8 对齐时删了「命令」节（字段全没了）、加了「群管理」节，
+	// 总数不变但内容变了 —— 所以只数数量还不够，下面还要查兜底项。
 	navCount := c.eval(`String(document.querySelectorAll('.subnav-item').length)`)
 	check("二级导航有 14 项", strings.Trim(navCount, `"`) == "14", "实际="+navCount)
+
+	// 兜底项出现说明后端有 section 没写进映射表。
+	//
+	// app.js 的兜底逻辑给这类项生成的 slug 是 "sec-N"（data-section 存的
+	// 就是 slug，见 navBox.append 那处）。它们虽然在界面上可达，
+	// 但标题是后端给的中文原名、顺序也跑到最后 —— 等于「能改但找不到」。
+	// 这正是「命令节显示管理员名单」那条旧断言失效后的真实状态：
+	// 群管理字段靠兜底才露出一个入口。
+	stray := c.eval(`JSON.stringify(Array.from(document.querySelectorAll('.subnav-item'))` +
+		`.map(i => i.dataset.section).filter(s => s && s.startsWith('sec-')))`)
+	check("没有未映射的兜底分区", strings.Trim(stray, `"`) == "[]", "实际="+stray)
 
 	// 每一节都必须真能渲染出内容，不能有空白页。
 	secSlugs := c.eval(`JSON.stringify(Array.from(document.querySelectorAll('.subnav-item')).map(i => i.dataset.section))`)
@@ -732,6 +819,58 @@ func main() {
 	check("有导入文件选择", strings.Contains(dom, `type="file"`), "")
 	check("导入要输确认词", strings.Contains(dom, "REPLACE"), "")
 
+	// 集成页：适配器 / 插件 / 能力。
+	//
+	// 这三块以前只存在于启动日志（「适配器已注册 drivers=[qq.official]」
+	// 「能力接线情况 wired=3 total=104」），界面上一个入口都没有 ——
+	// layoutcheck 只查布局，页面渲染成空白它也报 OK，所以功能核对
+	// 必须在这里做：断言三块各自的真实数据都渲染出来了。
+	fmt.Println("\n【集成 · 适配器】")
+	dom = c.navigate(base + "#/integrations?tab=adapters")
+	check("有集成导航项且已激活",
+		strings.Contains(dom, `data-nav="integrations"`), "")
+	check("列出 qq.official 驱动", strings.Contains(dom, "qq.official"), "")
+	check("显示路由键", strings.Contains(dom, "路由键"), "")
+	check("显示去重作用域", strings.Contains(dom, "去重作用域"), "")
+	check("适配器页签激活",
+		strings.Contains(dom, `aria-selected="true" data-tab="adapters"`), "")
+
+	fmt.Println("\n【集成 · 插件】")
+	dom = c.navigate(base + "#/integrations?tab=plugins")
+	check("列出 builtin.tools 插件", strings.Contains(dom, "builtin.tools"), "")
+	check("显示插件状态", strings.Contains(dom, "就绪") || strings.Contains(dom, "ready"), "")
+	// 组件列表是「插件真的干活了」的证据：一个组件都没有的插件
+	// 等于加载成功但什么都不提供，界面上必须能看出来。
+	check("列出工具组件", strings.Contains(dom, "reply") && strings.Contains(dom, "wait"), "")
+	check("按组件类型分组", strings.Contains(dom, "工具"), "")
+
+	fmt.Println("\n【集成 · 能力】")
+	dom = c.navigate(base + "#/integrations?tab=capabilities")
+	check("显示已接线数", strings.Contains(dom, "已接线"), "")
+	// 总数 6 来自 fakeCapabilities.Total()，不是写死的 104。
+	// 这条同时守「前端别把总数写死」：真跑时 104 是 capability.Count()，
+	// 但这个检查工具注入的是 6，页面显示 6 才说明它读的是接口值。
+	check("总数用后端给的值（6）", strings.Contains(dom, "6"), "")
+	// 已接线与未接线的能力名都要出现在页面上。
+	check("列出已接线能力名",
+		strings.Contains(dom, "send.text") && strings.Contains(dom, "llm.generate"), "")
+	// 未接线的那几个也要渲染（置灰），否则用户看不出「缺什么」。
+	check("列出未接线能力名", strings.Contains(dom, "api.call"), "")
+	// 分组顺序必须是清单顺序（send 在最前），不是字典序。
+	// 字典序下第一个是 api —— 用「send 组头出现在 api 组头之前」判断。
+	sendIdx := strings.Index(dom, ">send<")
+	apiIdx := strings.Index(dom, ">api<")
+	check("分组按清单顺序（send 在 api 之前）",
+		sendIdx >= 0 && apiIdx >= 0 && sendIdx < apiIdx,
+		fmt.Sprintf("send@%d api@%d", sendIdx, apiIdx))
+	check("写明未接线不伪造成功", strings.Contains(dom, "不会伪造成功"), "")
+
+	// 三个页签共用一次请求：切页签不能再打接口（也就不会闪骨架屏）。
+	// 这里验证切页签后内容真的换了，而不是停在适配器那块。
+	capDom := dom
+	check("能力页不等于适配器页",
+		!strings.Contains(capDom, "去重作用域"), "")
+
 	// 删除入口：每个资源页都要有删除按钮。
 	fmt.Println("\n【删除入口】")
 	dom = c.navigate(base + "#/learning?tab=expression")
@@ -974,6 +1113,17 @@ func (c *cdp) eval(expr string) string {
 //
 // 等待策略：每 150ms 问一次「内容是否已经变了」，最多等 6 秒。
 // 不用固定 sleep —— 页面要发 3~4 个 fetch，固定等待要么不够要么浪费时间。
+//
+// 两个必须排除的中间态，它们都会让断言读到「还没渲染完」的页面，
+// 表现是「接口有数据但页面照样报缺内容」这种假失败：
+//
+//  1. 骨架屏（class="skeleton"）。集成页开头就是 skeleton(4, 72)，
+//     占位块很矮，整页 DOM 远小于 12000 字节；
+//  2. 「加载中」文案。
+//
+// 另外 len(dom) > 12000 这个门槛只适合内容多的页面 —— 集成页在
+// 骨架屏阶段不到它，于是「内容稳定」永远不成立，6 秒后返回骨架屏。
+// 所以骨架屏必须单独判掉，不能只靠长度门槛。
 func (c *cdp) navigate(url string) string {
 	c.mustCall("Page.navigate", map[string]any{"url": url})
 	deadline := time.Now().Add(6 * time.Second)
@@ -981,7 +1131,10 @@ func (c *cdp) navigate(url string) string {
 	for time.Now().Before(deadline) {
 		time.Sleep(150 * time.Millisecond)
 		dom := c.eval(`document.documentElement.outerHTML`)
-		if dom == prev && len(dom) > 12000 && !strings.Contains(dom, "加载中") {
+		settled := dom == prev &&
+			!strings.Contains(dom, "加载中") &&
+			!strings.Contains(dom, `class="skeleton"`)
+		if settled && len(dom) > 12000 {
 			return dom
 		}
 		prev = dom

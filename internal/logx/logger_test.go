@@ -545,40 +545,6 @@ func TestLoggerNameFromGetNotDropped(t *testing.T) {
 	}
 }
 
-// TestNamedDerivesWithoutDuplicating 回归 [P2-1] 连带问题：Named 不叠两个 logger=。
-//
-// 旧实现里 Named 在已有名字上再 With 一层，出现
-// `logger=agent.loop logger=agent.loop.sub` 两个重复字段。
-func TestNamedDerivesWithoutDuplicating(t *testing.T) {
-	var buf bytes.Buffer
-	lv := consoleLvAt(slog.LevelDebug)
-	withRootLogger(t, newDualHandler(&buf, nil, lv, lv))
-
-	Get("agent.loop").Named("sub").Warn("派生名字")
-
-	out := buf.String()
-	if !strings.Contains(out, "[agent.loop.sub] 派生名字") {
-		t.Errorf("Named 的派生名没进 `[...]` 列：\n%s", out)
-	}
-	if got := strings.Count(out, "logger="); got != 0 {
-		t.Errorf("出现了 %d 个 logger= 字段，期望 0：\n%s", got, out)
-	}
-}
-
-// TestGetWithKeepsFieldsAndName 验证 With 的字段照常输出、logger 名不丢。
-func TestGetWithKeepsFieldsAndName(t *testing.T) {
-	var buf bytes.Buffer
-	lv := consoleLvAt(slog.LevelDebug)
-	withRootLogger(t, newDualHandler(&buf, nil, lv, lv))
-
-	Get("emoji").With("hash", "abc123").Info("收藏表情")
-
-	out := buf.String()
-	if !strings.Contains(out, "[emoji] 收藏表情 hash=abc123") {
-		t.Errorf("名字或 With 字段丢失：\n%s", out)
-	}
-}
-
 // TestLineTimestampHasYearAndMillis 回归 [P2-5]：行时间戳含年份与毫秒。
 //
 // 旧格式 `01-02 15:04:05` 跨年日志无法区分，且与归档名里的年份对不上。
@@ -698,4 +664,9 @@ func TestResetAllowsRepeatedInit(t *testing.T) {
 		// 恢复成「未初始化」基线，不把本测试的 handler 留给后面的测试。
 		Reset()
 	})
+}
+
+// newTextHandler 只写一个出口（非分级场景用，从 handler.go 移来）。
+func newTextHandler(out io.Writer, level *slog.LevelVar) *textHandler {
+	return newDualHandler(out, nil, level, level)
 }

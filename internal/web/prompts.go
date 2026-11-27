@@ -81,6 +81,16 @@ var promptDescriptions = map[string]struct {
 		name: "规划提示词",
 		desc: "决定机器人什么时候回复、调用哪个工具。改动风险最高的一段。",
 	},
+	"planner_action_judge": {
+		name:     "动作判断提示词",
+		desc:     "Planner 只说了话、没调工具时的补救判断：问它是想回话还是想等着。改动它会直接影响「想了半天一个字都不发」这类情况。",
+		advanced: true,
+	},
+	"maisaka_wait_reminder": {
+		name:     "连续等待提醒",
+		desc:     "连续定时等待 3 次后追加在 Planner 请求尾部的一句话，劝模型延长等待或结束本轮。改动它会影响「机器人一直干等不说话」的表现。",
+		advanced: true,
+	},
 	"replyer": {
 		name: "回复提示词",
 		desc: "把 Planner 的决定写成真正发出去的那句话。",
@@ -119,6 +129,34 @@ var promptDescriptions = map[string]struct {
 	"jargon_inference_content_only": {
 		name:     "黑话含义推断（只看词条）",
 		desc:     "上下文不足时的兑底：只凭词条本身猜含义。",
+		advanced: true,
+	},
+	// 以下四份是 v1.4.8 对齐过程中新增的模板。
+	// 新增模板必须同时登记到这里，否则界面上它显示为空名（
+	// 有 TestPromptCatalogExposesEveryTemplate 守着）。
+	"planner_memory_group": {
+		name:     "记忆注入说明（群聊）",
+		desc:     "把「聊天回想」塞进 Planner 请求时用的引导语，群聊版。对应参考的 planner_memory_group。",
+		advanced: true,
+	},
+	"planner_memory_private": {
+		name:     "记忆注入说明（私聊）",
+		desc:     "把「聊天回想」塞进 Planner 请求时用的引导语，私聊版。对应参考的 planner_memory_private。",
+		advanced: true,
+	},
+	"planner_wait_completed": {
+		name:     "等待结束回执",
+		desc:     "定时等待到期时回填给 Planner 的一条结果，告诉它等了多久、期间有没有新消息。改了会影响「等完之后知不知道自己在等什么」。",
+		advanced: true,
+	},
+	"schedule_due": {
+		name:     "日程到期提示词",
+		desc:     "日程到期时投递给 Planner 的内部任务正文（模板里会填上日程内容）。改了会影响「到期后机器人还记不记得自己要做什么」。",
+		advanced: true,
+	},
+	"reply_conversation_analysis": {
+		name:     "对话局面分析提示词",
+		desc:     "Replyer 生成前对当前局面的一句话概括（对应 reply.chat_anlyze 的语义：转述事实，不指导怎么回复）。",
 		advanced: true,
 	},
 }
@@ -392,10 +430,16 @@ func (s *Server) importBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.log.Warn("已导入备份，需要重启才能生效", "old_backup", backupPath)
+	s.log.Warn("已导入备份，数据库已关闭，必须重启", "old_backup", backupPath)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"message": "已写入，重启程序后生效（当前正在使用的库还是旧的）",
+		"ok": true,
+		// 文案必须说清「现在就坏了」，不能只说「重启后生效」。
+		//
+		// 导入的实质是：连接池已关闭、主库文件已换掉，这个进程里的
+		// 所有读库接口从这一秒起都返回 503（见 server.go 的 requireDB）。
+		// 旧文案「当前正在使用的库还是旧的」是错的 —— 那条描述属于
+		// 「复制一份新文件、下次启动再打开」的实现，而我们是真的换掉了。
+		"message": "已替换数据库文件并关闭连接，必须立即重启程序；重启前数据接口会返回 503",
 		"backup":  backupPath,
 		"restart": true,
 	})

@@ -15,6 +15,10 @@
 //     而方法体属于配置包本身，被扫描排除掉了。
 //   - chat.timing.private_talk_value
 //     通过 Config.TalkValue(isGroup) 读取，同理。
+//   - llm.providers.{api_key,auth_type,auth_header_name,auth_header_prefix,auth_query_name}
+//     通过 config.ApplyAuth() 读取（internal/config/auth.go）——
+//     llm 与 embedding 两侧共用的鉴权实现。收进配置包是为了消掉
+//     两份逐字相同的拷贝，代价就是这几项数不到外部读取点。
 //
 // 这类「经由配置包内的方法读取」的字段，本工具数不到 —— 它只认
 // `.Field` 形式的选择器。把它们列进 waivedPaths 而不是改判据：
@@ -44,6 +48,12 @@ var waivedPaths = map[string]bool{
 	"llm.providers.max_retry":        true,
 	"llm.providers.retry_interval":   true,
 	"chat.timing.private_talk_value": true,
+	// 经由 config.ApplyAuth 读取（llm 与 embedding 共用的鉴权实现）。
+	"llm.providers.api_key":            true,
+	"llm.providers.auth_type":          true,
+	"llm.providers.auth_header_name":   true,
+	"llm.providers.auth_header_prefix": true,
+	"llm.providers.auth_query_name":    true,
 }
 
 func main() {
@@ -240,8 +250,22 @@ func usedFieldNames(root string) (map[string][]string, error) {
 			return nil
 		}
 		norm := filepath.ToSlash(path)
-		if strings.HasPrefix(norm[strings.Index(norm, "internal/"):], "internal/config/") {
-			return nil // 配置包自身不算「使用」
+		// 注意：这里原本把整个 internal/config/ 都跳过，理由是
+		// 「配置包自身不算使用」。那个规则太粗，害过两次：
+		//
+		//   - 配置包里的 getter（如 SessionContextSize / TalkValue /
+		//     MaxContextTokens）是**合法的读取方**。业务代码通过
+		//     `cfg.SessionContextSize(true)` 读，字段名根本不出现在
+		//     业务代码里，于是被误报成「零使用」。
+		//   - 但配置包里的 setter（fields.go 的 getConfigValue /
+		//     setConfigValue）只是把字段搬来搬去，不算真使用。
+		//
+		// 现在只跳过 fields.go 与 store.go 这两个「字段搬运工」，
+		// 其余 config 包文件参与统计。
+		base := filepath.Base(norm)
+		if strings.Contains(norm, "internal/config/") &&
+			(base == "fields.go" || base == "store.go") {
+			return nil // 字段搬运与快照，不算使用
 		}
 		if strings.Contains(norm, "internal/mock/") {
 			return nil // 测试脚手架不算

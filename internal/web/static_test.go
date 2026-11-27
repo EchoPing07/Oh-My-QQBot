@@ -29,6 +29,7 @@ var registeredAPIs = map[string]bool{
 	"/api/logout":                    true,
 	"/api/status":                    true,
 	"/api/overview":                  true,
+	"/api/integrations":              true,
 	"/api/sessions":                  true,
 	"/api/sessions/delete":           true,
 	"/api/messages/delete":           true,
@@ -1026,15 +1027,27 @@ func TestStaticConfigSectionNav(t *testing.T) {
 	if !strings.Contains(js, "const CONFIG_SECTIONS = [") {
 		t.Fatal("缺少配置分区表 CONFIG_SECTIONS")
 	}
-	// 14 个分区必须都在表里，少一个那批字段就在界面上消失。
+	// 分区必须都在表里，少一个那批字段就在界面上消失。
+	//
+	// 这份清单跟着 internal/config/fields.go 的 Section 值走：
+	//   - 「命令」节在 v1.4.8 对齐后已不存在（原来只有
+	//     qq.assign_admin_ids 一个字段，护着两个已删除的命令）；
+	//   - 「群管理」是 v1.4.8 新增的真实分区（禁言/撤回/踢人 + 三个限制）。
+	// 不删旧的、不加新的，后者会靠兜底生成一个 slug 为 sec-N 的项 ——
+	// 字段可达但标题是中文原名、排在最后，等于「能改但找不到」。
+	// uicheck 的「没有未映射的兜底分区」守的就是这件事。
 	for _, slug := range []string{
 		"'connection'", "'identity'", "'personality'", "'chat'", "'quote'",
 		"'response'", "'filter'", "'memory'", "'emoji'", "'learning'",
-		"'keywords'", "'command'", "'runtime'", "'info'",
+		"'keywords'", "'admin'", "'runtime'", "'info'",
 	} {
 		if !strings.Contains(js, "slug: "+slug) {
 			t.Errorf("分区表缺少 slug %s", slug)
 		}
+	}
+	// 已删除的分区不许留在表里：留着会渲染出一个点进去什么都没有的空节。
+	if strings.Contains(js, "slug: 'command'") {
+		t.Error("「命令」分区已随命令删除而消失，映射表里不该再留着它")
 	}
 
 	// 每节独立保存栏 + 独立 submit 监听。
@@ -1452,4 +1465,151 @@ func TestStaticEventsDriveAutoRefresh(t *testing.T) {
 	if !strings.Contains(js, "function refreshOverviewSilently(") {
 		t.Error("app.js 里缺少 refreshOverviewSilently：概览自动刷新没接上")
 	}
+}
+
+// TestStaticIntegrationsPage 守「集成」页：适配器 / 插件 / 能力三块要有落点。
+//
+// 这三套注册表（adapter.Registry / plugin.Registry / capability.Registry）
+// 后端早就落地了，但界面上一度一个入口都没有 —— 表现是启动日志里那句
+// 「能力接线情况 wired=3 total=104」只有看日志的人知道，而「适配器」
+// 和「插件」这两个词在界面上根本不存在，用户看不懂它们是什么。
+//
+// 这条测试守的是「概念在界面上可见」这件事本身：
+// 少一个页签，那一块就又回到只能读日志的状态。
+func TestStaticIntegrationsPage(t *testing.T) {
+	js := readStatic(t, "app.js")
+	html := readStatic(t, "index.html")
+	css := readStatic(t, "style.css")
+
+	// 导航项、路由、视图函数、图标四处都要在。
+	// TestStaticRoutesMatchNav 只看 data-nav 与 ROUTES 的双向对应，
+	// 查不出「路由有了但 viewIntegrations 没写」这种半成品。
+	if !strings.Contains(html, `data-nav="integrations"`) {
+		t.Error("index.html 里缺少「集成」导航项")
+	}
+	if !strings.Contains(html, `id="i-plug"`) {
+		t.Error("index.html 里缺少 i-plug 图标定义")
+	}
+	if !strings.Contains(js, "integrations: {") {
+		t.Error("app.js 里缺少 integrations 路由")
+	}
+	if !strings.Contains(js, "function viewIntegrations(") {
+		t.Error("app.js 里缺少 viewIntegrations 函数")
+	}
+
+	// 三个页签的 id 必须与契约一致（docs/integrations-contract.md 第 3 节）。
+	// 改名会让 ?tab= 的旧链接失效，且默认页签回退到第一个 —— 静默换页。
+	for _, want := range []string{"id: 'adapters'", "id: 'plugins'", "id: 'capabilities'"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("集成页缺少页签 %s", want)
+		}
+	}
+	// DEFAULT_TAB 必须显式声明，别依赖「取 tabs[0]」这个隐含行为。
+	if !strings.Contains(js, "integrations: 'adapters'") {
+		t.Error("DEFAULT_TAB 缺少 integrations 默认页签")
+	}
+
+	// 三个渲染分支各一个函数，且必须真的被分发到。
+	// 只定义不调用 = 那个页签永远空白（本项目在 saveBar 上踩过同款）。
+	for _, want := range []string{
+		"renderIntegrationsAdapters", "renderIntegrationsPlugins",
+		"renderIntegrationsCapabilities",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js 里缺少 %s", want)
+		}
+	}
+
+	// 接口调用必须走契约里的那一个，不要拆成三个。
+	if !strings.Contains(js, "'/api/integrations'") {
+		t.Error("集成页没有调用 /api/integrations")
+	}
+
+	// 未接线能力绝不伪造成功 —— 这句话必须显示在界面上。
+	// 后端约定是 ErrNotWired，前端不把这句写出来，用户会以为没接线
+	// 只是「还没做」，而不是「调了会报错」。
+	if !strings.Contains(js, "不会伪造成功") {
+		t.Error("能力页必须写明「未接线返回明确错误、不会伪造成功」")
+	}
+
+	// 样式三分支各自要有落点。
+	for _, want := range []string{".intg-", ".intg-cap-bar"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("style.css 里缺少 %s 规则", want)
+		}
+	}
+}
+
+// TestStaticIntegrationsLayoutSafe 守「集成页的排版不会被长内容撑破」。
+//
+// 适配器的 driver_id、能力的 name 都是不带空格的长串，插件 id 形如
+// "builtin.tools"，这些在 390px 的视口里极容易撑出横向滚动条。
+// layoutcheck 能测到，但它在浏览器里跑；这条静态检查更早、更快。
+func TestStaticIntegrationsLayoutSafe(t *testing.T) {
+	css := readStatic(t, "style.css")
+
+	// 长 ID 必须允许任意位置断行。
+	if !strings.Contains(css, "overflow-wrap: anywhere") {
+		t.Error("缺少 overflow-wrap: anywhere：长 ID 会把卡片撑出横向滚动条")
+	}
+
+	// 集成页的多列 grid 必须用 minmax(0, 1fr)。
+	//
+	// 裸 1fr 的隐含最小值是 auto（= min-content），一个长 platform 名
+	// 就能把两栏布局撑破 —— 这是本项目在会话页真实踩过的坑。
+	//
+	// 这里只扫 .intg-* 自己的规则块：全局的裸 1fr 已由
+	// TestStaticGridColumnsHaveZeroMin 守着，重复扫会对同一个错报两遍。
+	for _, block := range intgCSSBlocks(css) {
+		for _, line := range strings.Split(block.body, "\n") {
+			tl := strings.TrimSpace(line)
+			if !strings.Contains(tl, "grid-template-columns") {
+				continue
+			}
+			if !strings.Contains(tl, " 1fr") || strings.Contains(tl, "minmax(") ||
+				strings.Contains(tl, "auto-fit") || strings.Contains(tl, "auto-fill") ||
+				strings.HasSuffix(tl, "columns: 1fr;") {
+				continue
+			}
+			t.Errorf("集成页 %s 里的多列 grid 用了裸 1fr，会被长内容撑破：%q", block.selector, tl)
+		}
+	}
+}
+
+// intgCSSBlocks 取出 style.css 里选择器带 .intg- 的全部规则块。
+//
+// 返回选择器与块体，供上面的排版检查按块扫描 —— 不按块扫就没法区分
+// 「集成页的 1fr」与「别的页面的 1fr」，会把错误报在不该报的地方。
+func intgCSSBlocks(css string) []struct{ selector, body string } {
+	var out []struct{ selector, body string }
+
+	// 逐个 { 往前找选择器、往后配对 }。
+	depth := 0
+	start := -1
+	selStart := 0
+	for i := 0; i < len(css); i++ {
+		switch css[i] {
+		case '{':
+			if depth == 0 {
+				start = i + 1
+				selStart = i
+				// 选择器从上一个 } 或 ; 之后开始，这里回退到行首即可，
+				// 规则块的选择器总在同一行上（本文件没有多行选择器）。
+				for selStart > 0 && css[selStart-1] != '\n' && css[selStart-1] != '}' {
+					selStart--
+				}
+			}
+			depth++
+		case '}':
+			depth--
+			if depth == 0 && start >= 0 {
+				selector := strings.TrimSpace(css[selStart:i])
+				if strings.Contains(selector, ".intg-") {
+					out = append(out, struct{ selector, body string }{selector, css[start:i]})
+				}
+				start = -1
+			}
+		}
+	}
+	return out
 }

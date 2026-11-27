@@ -123,9 +123,24 @@ var pages = []struct {
 	{"配置-表情包", "#/config?section=emoji", ""},
 	{"配置-学习", "#/config?section=learning", ""},
 	{"配置-关键词", "#/config?section=keywords", ""},
-	{"配置-命令", "#/config?section=command", ""},
+	// 「命令」节在 v1.4.8 对齐后已经不存在（字段全删），改成「群管理」——
+	// 那是新增的禁言/撤回/踢人三个开关加三个限制，6 个字段 + 说明文字。
+	{"配置-群管理", "#/config?section=admin", ""},
 	{"配置-运行", "#/config?section=runtime", ""},
 	{"配置-信息", "#/config?section=info", ""},
+	// 集成页三块都是「长 ID 满屏」的典型：driver_id、路由键、
+	// 插件 id、能力名（api.replace_dynamic、desktop_pet.play_animation
+	// 这种 30+ 字符不带空格的串）在 390px 下最容易撑破卡片。
+	{"集成-适配器", "#/integrations?tab=adapters", ""},
+	{"集成-插件", "#/integrations?tab=plugins", ""},
+	{"集成-能力", "#/integrations?tab=capabilities", ""},
+	// 能力页的分组是可展开的 <details>：收起时只有组头，
+	// 展开后是 100+ 个能力名 —— 两种状态的布局完全不同，都要跑。
+	{"集成-能力-展开", "#/integrations?tab=capabilities", `(function(){
+		const ds = Array.from(document.querySelectorAll('details'));
+		ds.forEach(d => { d.open = true; });
+		return 'opened=' + ds.length;
+	})()`},
 	{"模型-服务商", "#/models", ""},
 	// 探活结果卡是动态插入的 DOM，不点一次「测试」就永远不存在。
 	// 它有错误原文、建议、模型列表三块文字，是最容易溢出的那种内容。

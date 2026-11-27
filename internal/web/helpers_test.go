@@ -276,6 +276,20 @@ func seedData(t *testing.T, db *store.DB) {
 	ctx := context.Background()
 	now := time.Now().Truncate(time.Second)
 
+	// 消息时间基准。
+	//
+	// 不能直接写 now-3min：测试若在零点刚过时跑，「三条消息都在今天」这个前提
+	// 就不成立了，`TestOverviewAPI` 的「今日消息数应为正」断言必然失败。
+	// 这种 flake 只在深夜跑测试才出现，很难复现 —— 所以要显式夹在今天之内。
+	//
+	// 夹到零点而不是「往后挪几秒就完」：这里要保证三条消息的时间严格递增，
+	// 因为 messages 接口按时间正序返回，测试会断言首条是 msg-0001。
+	msgBase := now.Add(-3 * time.Minute)
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	if msgBase.Before(midnight) {
+		msgBase = midnight
+	}
+
 	sessions := []*domain.Session{
 		{
 			ID:           groupSessionID,
@@ -319,7 +333,7 @@ func seedData(t *testing.T, db *store.DB) {
 			IsAt:       true,
 			PlainText:  "第一句",
 			Segments:   []domain.Segment{domain.Text("第一句")},
-			ReceivedAt: now.Add(-3 * time.Minute),
+			ReceivedAt: msgBase,
 		},
 		{
 			ID:         "msg-0002",
@@ -332,7 +346,7 @@ func seedData(t *testing.T, db *store.DB) {
 			IsGroup:    true,
 			PlainText:  "第二句",
 			Segments:   []domain.Segment{domain.Text("第二句")},
-			ReceivedAt: now.Add(-2 * time.Minute),
+			ReceivedAt: msgBase.Add(1 * time.Minute),
 		},
 		{
 			ID:         "msg-0003",
@@ -343,7 +357,7 @@ func seedData(t *testing.T, db *store.DB) {
 			UserName:   "小明",
 			PlainText:  "私聊一句",
 			Segments:   []domain.Segment{domain.Text("私聊一句")},
-			ReceivedAt: now.Add(-1 * time.Minute),
+			ReceivedAt: msgBase.Add(2 * time.Minute),
 		},
 	}
 	for _, m := range msgs {

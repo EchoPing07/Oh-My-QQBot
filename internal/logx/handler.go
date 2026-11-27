@@ -50,11 +50,6 @@ type textHandler struct {
 	attrs []slog.Attr
 }
 
-// newTextHandler 只写一个出口（测试与非分级场景用）。
-func newTextHandler(out io.Writer, level *slog.LevelVar) *textHandler {
-	return newDualHandler(out, nil, level, level)
-}
-
 // newDualHandler 让终端与文件各用一个级别门槛。
 func newDualHandler(console, file io.Writer, consoleLv, fileLv *slog.LevelVar) *textHandler {
 	if consoleLv == nil {

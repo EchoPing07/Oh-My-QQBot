@@ -30,6 +30,11 @@ func TestPromptCatalogExposesEveryTemplate(t *testing.T) {
 		"emoji_content_analysis", "mid_term_memory_summary", "person_profile",
 		"learn_style", "learn_jargon",
 		"jargon_inference_with_context", "jargon_inference_content_only",
+		// v1.4.8 对齐新增的四份。加模板时必须同时登记到
+		// promptDescriptions，否则界面上显示名是空的（下面那条断言会红）。
+		"planner_action_judge", "maisaka_wait_reminder",
+		"planner_memory_group", "planner_memory_private",
+		"planner_wait_completed", "reply_conversation_analysis", "schedule_due",
 	}
 	for _, name := range want {
 		if !strings.Contains(string(body), `"name":"`+name+`"`) {

@@ -24,7 +24,6 @@ func main() {
 	registry := tool.NewRegistry()
 	registry.MustRegister(tool.NewReplyTool(true))
 	registry.MustRegister(tool.NewWaitTool())
-	registry.MustRegister(tool.NewStopTool())
 
 	// 按配置注册可选工具，与 app.go 保持一致。
 	//
@@ -34,14 +33,13 @@ func main() {
 	if cfg.Memory.Enabled {
 		registry.MustRegister(tool.NewQueryMemoryTool())
 	}
-	if cfg.Emoji.Enabled {
-		registry.MustRegister(tool.NewSendEmojiTool())
-		registry.MustRegister(tool.NewShowEmojiListTool())
-	}
+	// 表情包工具已删除（1.4.8 删了 send_emoji.py / show_emoji_list.py，
+	// 能力并入 reply 的 attach_emoji）。这里刻意不留任何注册，
+	// 与 app.go 保持一致 —— 提示词工具必须与生产一致，否则打出来的
+	// 规则块会多或少一块，调提示词时对着不存在的现象调。
 
 	builder := agent.NewPromptBuilder(config.Wrap(cfg), pm)
 
-	av := tool.Availability{IsGroup: false, Platform: "qq"}
 	historyForReplyer := []*domain.Message{
 		{
 			MessageID:  "msg-1",
@@ -52,7 +50,7 @@ func main() {
 			ReceivedAt: time.Now(),
 		},
 	}
-	msgs, err := builder.BuildPlannerMessages(false, historyForReplyer, nil, time.Now(), av, registry)
+	msgs, err := builder.BuildPlannerMessages(false, historyForReplyer, nil, time.Now(), registry)
 	if err != nil {
 		panic(err)
 	}
@@ -73,7 +71,7 @@ func main() {
 	}
 
 	fmt.Println("========== TOOLS ==========")
-	for _, t := range registry.Definitions(av) {
+	for _, t := range registry.Definitions() {
 		fmt.Printf("- %s: %s\n", t.Function.Name, t.Function.Description)
 	}
 

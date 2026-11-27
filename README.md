@@ -59,7 +59,7 @@ models = ['planner']   # 思考用，必须支持工具调用
 models = ['replyer']   # 说话用，可以换个更快的
 ```
 
-**Planner 必须支持 function calling**，否则无法调用 `reply` / `wait` / `stop`，整条链路走不通。
+**Planner 必须支持 function calling**，否则无法调用 `reply` / `wait`，整条链路走不通。
 
 **别用纯推理模型做 Replyer。** 实测某个推理模型回一句话会先输出 1.4 万字符思考、
 吃满 `max_tokens` 导致正文为空，单次耗时 90 秒以上。Replyer 要的是「快 + 会说人话」，
@@ -194,8 +194,8 @@ h.SendMessage("你好", true)          // 注入一条消息
 text := h.WaitForSend(10*time.Second) // 等它发出
 ```
 
-覆盖的场景包括：基础回复、`stop` 不说话、`wait` 后继续、多轮工具循环、
-重启后上下文恢复、私聊触发、静默频率、工具报错不崩、模型报错不卡死、长回复分条。
+覆盖的场景包括：基础回复、`wait` 不带 `seconds` 时结束本轮不说话、带 `seconds` 后继续、
+多轮工具循环、重启后上下文恢复、私聊触发、静默频率、工具报错不崩、模型报错不卡死、长回复分条。
 
 ### 真实端点体检
 

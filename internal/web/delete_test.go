@@ -361,7 +361,7 @@ func TestPromptsListAndSave(t *testing.T) {
 	// 少一个就 400（少了 {bot_name} 模型就不知道自己叫什么，
 	// 而这种错不会报错，只会让机器人变得很奇怪）。
 	resp, body = env.do(http.MethodPut, "/api/prompts",
-		`{"name":"planner","content":"这是测试用的提示词 {bot_name}{bot_alias_notice}{behavior_style}{bot_nickname_notice}{group_chat_attention_block}{query_memory_rule}{emoji_hint_rule}"}`)
+		`{"name":"planner","content":"这是测试用的提示词 {personality}{bot_name}{bot_alias_notice}{behavior_style}{bot_nickname_notice}{group_chat_attention_block}{query_memory_rule}{emoji_hint_rule}"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("保存状态码 = %d，body=%s", resp.StatusCode, body)
 	}

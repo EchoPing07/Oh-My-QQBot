@@ -942,6 +942,18 @@ a { color: inherit; text-decoration: none; }
 [data-theme="dark"] .avatar.tone-4 { background: #292424; color: #a29493; }
 [data-theme="dark"] .avatar.tone-5 { background: #26242b; color: #98919f; }
 
+/* 真实头像图片（QQ 的 qlogo 路由）。
+   圆形裁切 + object-fit: cover：平台给的是头像方图，但尺寸不保证，
+   cover 比 contain 更像 IM 里的头像，也不会出现留白边框。
+   背景色继承 .avatar 的 tone，图片加载完成前不会是一块白。 */
+.avatar-img {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+  display: block;
+}
+
 /* 机器人头像：空心描边，和真人靠填充区分开。 */
 .avatar.avatar-bot {
   background: transparent;
@@ -3039,4 +3051,300 @@ a { color: inherit; text-decoration: none; }
 @media (max-width: 720px) {
   .talk-msg { max-width: 88%; }
   .talk-msgs { padding: 12px; }
+}
+
+/* ============ 集成（适配器 / 插件 / 能力） ============
+
+   这一页只读，视觉上要与「能改的配置页」拉开距离：
+   没有输入框、没有保存栏，全部是「一枚徽章 + 若干行只读信息」。
+
+   两条排版纪律（有测试守着，别改回去）：
+   1. driver_id / route_key / 能力名都是不带空格的长串（如
+      qq:7246569821734997014:*），容器一律 overflow-wrap: anywhere，
+      否则 390px 视口下整张卡片被撑出横向滚动条。
+   2. 这里只用 flex 做左右分栏，不用多列 grid —— 少一处裸 1fr 的坑。 */
+
+.intg-list { display: flex; flex-direction: column; gap: 10px; }
+
+.intg-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  padding: 14px 16px;
+}
+
+.intg-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+/* driver_id 是这张卡的标题，用等宽大字：它本身就是个标识符，
+   比例字体下 qq.official 的点号容易看丢。 */
+.intg-title {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.intg-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.intg-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.intg-meta {
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-4);
+  overflow-wrap: anywhere;
+}
+
+.intg-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.intg-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.intg-row-k {
+  flex: 0 0 76px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+/* 值必须能任意位置断行：路由键里没有空格，普通换行规则对它无效。 */
+.intg-row-v {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.intg-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  font-size: 10.5px;
+  color: var(--ink-4);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 插件加载失败的原因：这一页唯一需要用户动手处理的信息，
+   所以给足对比度，且保留原文换行（后端错误常是多行）。 */
+.intg-err {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in oklab, var(--err) 38%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in oklab, var(--err) 7%, transparent);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--err);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* failed 状态徽章。.tag-ok / .tag-warn 由通用标签样式提供，
+   红色这枚原来没有用例，这里补上（info 不是装饰，是状态）。 */
+.tag-bad {
+  border-color: color-mix(in oklab, var(--err) 40%, transparent);
+  color: var(--err);
+}
+
+.intg-comp-group { margin-top: 12px; }
+
+.intg-comp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.intg-comp-list { display: flex; flex-direction: column; }
+
+.intg-comp {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.intg-comp:last-child { border-bottom: none; }
+
+.intg-comp-name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.intg-scope {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--ink-4);
+  white-space: nowrap;
+}
+
+/* 能力页的「大数字 + 进度条」。
+
+   进度条用明度差表达：底槽是 --bg-hover，已接线那截是 --ink。
+   不引第三种颜色 —— 接线率是量，不是状态。 */
+.intg-cap-summary {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  padding: 16px;
+}
+
+.intg-cap-num {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.intg-cap-num small {
+  margin-left: 2px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--ink-3);
+}
+
+.intg-cap-bar {
+  display: flex;
+  height: 8px;
+  margin-top: 10px;
+  border-radius: 4px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.intg-cap-fill {
+  height: 100%;
+  border-radius: 4px;
+  background: var(--ink);
+  transition: width 300ms cubic-bezier(0.2, 0.8, 0.3, 1);
+}
+
+.intg-cap-sub {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.intg-groups { display: flex; flex-direction: column; gap: 8px; }
+
+.intg-group {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+
+/* summary 自带三角标记，与左对齐的组名叠在一起很难看，去掉；
+   展开态靠 padding 与底色区分，不额外画图标。 */
+.intg-group-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+}
+.intg-group-head::-webkit-details-marker { display: none; }
+.intg-group[open] > .intg-group-head {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-sunken);
+}
+.intg-group-head:hover { background: var(--bg-hover); }
+
+.intg-group-name {
+  min-width: 0;
+  font-family: var(--mono);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.intg-group-count {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.intg-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 12px 14px;
+}
+
+.intg-cap {
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+/* 已接线：实心小圆点做标记 + 更实的边框。
+   圆点用 ::before 画，不用字符也不用 emoji —— 那些在不同字体下宽度不一致。 */
+.intg-cap-on {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+  color: var(--ink);
+  font-weight: 500;
+}
+.intg-cap-on::before {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--ink);
+  vertical-align: middle;
+}
+
+/* 未接线：整体压到最浅一档。它在这里表示「存在但没接」，
+   不是禁用态，所以不写 opacity —— 那会让文字在某些主题下不可读。 */
+.intg-cap-off { color: var(--ink-4); }
+
+@media (max-width: 900px) {
+  /* 窄屏下组头与徽章都靠左堆叠：并排时「名字 + 计数」会被挤到换行，
+     还不如一开始就允许换行，行高更稳。 */
+  .intg-card-head { align-items: flex-start; }
+  .intg-cap-num { font-size: 19px; }
+  .intg-rows .intg-row { flex-wrap: wrap; }
+  .intg-row-k { flex: 0 0 auto; }
+  .intg-foot { gap: 9px; }
 }

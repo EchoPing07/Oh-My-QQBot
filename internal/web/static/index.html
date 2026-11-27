@@ -34,6 +34,8 @@
   <symbol id="i-empty" viewBox="0 0 24 24"><path d="M4 13h4l1.5 3h5L16 13h4"/><path d="M5.5 5h13l1.5 8v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4l1.5-8Z"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <!-- 集成：插头。两脚 + 插头体 + 引线，与其它图标同为描边风格。 -->
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v3.5M15 3v3.5"/><path d="M6.5 6.5h11V11a5.5 5.5 0 0 1-11 0V6.5Z"/><path d="M12 16.5V21"/></symbol>
 </defs></svg>
 
 <!-- 登录 -->
@@ -93,6 +95,13 @@
       <p class="nav-group">配置管理</p>
       <a class="nav-item" href="#/config" data-nav="config">
         <svg class="ic"><use href="#i-config"/></svg><span>详细设置</span>
+      </a>
+      <!-- 集成：后端三套注册表（适配器驱动 / 插件 / 能力）的统一入口。
+           参考实现把「适配器设置」放在配置管理组，我们同样归在这里，
+           但只用一条入口 + 页内三个页签 —— 理由见
+           docs/integrations-contract.md 第 1 节。 -->
+      <a class="nav-item" href="#/integrations" data-nav="integrations">
+        <svg class="ic"><use href="#i-plug"/></svg><span>集成</span>
       </a>
       <a class="nav-item" href="#/models" data-nav="models">
         <svg class="ic"><use href="#i-model"/></svg><span>模型</span>

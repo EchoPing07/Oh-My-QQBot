@@ -88,11 +88,7 @@ func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 	// 删会话前先把它从运行时里摘掉：不然那个会话的 run 协程还在跑，
 	// 收到下一条消息时会用已经不存在的会话继续写入，
 	// 表现为「删掉的会话又冒出来了」。
-	if s.hub != nil {
-		if closer, ok := any(s.hub).(interface{ CloseSession(string) }); ok {
-			closer.CloseSession(id)
-		}
-	}
+	s.closeRuntime(id)
 
 	if err := s.store.Sessions().Delete(ctx, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -123,13 +119,24 @@ func (s *Server) handleMessagesDelete(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
 	if q.Get("all") == "1" {
+		// 先记下会话 ID，删完消息后要把它们从运行时里摘掉。
+		//
+		// 为什么必须摘：runtime 在内存里持有 history，删库不会影响它。
+		// 不摘的话「清空消息」之后，那个会话下一条消息进来时
+		// 模型仍然看得见刚被删掉的上下文 —— 用户眼里就是「删了它还记得」。
+		// 对齐参考实现（heartflow_manager.py:177-189：清上下文 = 淘汰 runtime）。
+		sessionIDs := s.allSessionIDs(ctx)
+
 		n, err := s.store.Messages().DeleteAll(ctx)
 		if err != nil {
 			s.log.Error("清空消息失败", "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		s.log.Warn("已清空全部消息", "deleted", n)
+		for _, id := range sessionIDs {
+			s.closeRuntime(id)
+		}
+		s.log.Warn("已清空全部消息", "deleted", n, "closed_runtimes", len(sessionIDs))
 		writeJSON(w, http.StatusOK, deleteResult{OK: true, Deleted: n})
 		return
 	}
@@ -148,8 +155,50 @@ func (s *Server) handleMessagesDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	// 与 handleSessionDelete 同款：删完消息必须把会话从运行时摘掉，
+	// 否则 runtime 的 history 里还留着已删除的对话。
+	s.closeRuntime(sessionID)
 	s.log.Info("已删除会话消息", "session", sessionID, "count", n)
 	writeJSON(w, http.StatusOK, deleteResult{OK: true, Deleted: n})
+}
+
+// closeRuntime 把一个会话从运行时里摘掉（若 hub 支持）。
+//
+// 为什么单独抽一个函数：三处删除路径（删会话 / 清空某会话消息 / 清空全库）
+// 都必须做同一件事。以前只有「删会话」做了，另两处漏了 ——
+// 表现是「清空消息后机器人还记得」，而且完全没有报错。
+//
+// hub 可能为 nil（单测），也可能不支持 CloseSession（假 Hub），
+// 两种情况都静默跳过：这属于「宿主没提供该能力」，不是错误。
+func (s *Server) closeRuntime(sessionID string) {
+	if s.hub == nil || sessionID == "" {
+		return
+	}
+	if closer, ok := any(s.hub).(interface{ CloseSession(string) }); ok {
+		closer.CloseSession(sessionID)
+	}
+}
+
+// allSessionIDs 列出当前所有会话 ID，供「清空全库」后逐个摘运行时用。
+//
+// 查库失败只记警告并返回空切片：清空消息本身已经做成了，
+// 不能因为摘不掉运行时就把整个操作判成失败。
+func (s *Server) allSessionIDs(ctx context.Context) []string {
+	if s.hub == nil {
+		return nil
+	}
+	sessions, err := s.store.Sessions().List(ctx, 0)
+	if err != nil {
+		s.log.Warn("清空全部消息后列出会话失败，运行时未摘除", "err", err)
+		return nil
+	}
+	ids := make([]string, 0, len(sessions))
+	for _, sess := range sessions {
+		if sess != nil && sess.ID != "" {
+			ids = append(ids, sess.ID)
+		}
+	}
+	return ids
 }
 
 // handleSessionRename 改会话的展示名。

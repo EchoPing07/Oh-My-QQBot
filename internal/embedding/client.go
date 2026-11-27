@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/config"
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/llm"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/logx"
 )
 
@@ -119,7 +120,7 @@ func (c *Client) Embed(ctx context.Context, texts []string) ([][]float32, error)
 	// 「服务商 timeout」里较小的那个，两个都 <= 0 时才真正不限时。
 	// 以前 provider.timeout 完全没被读取，固定 60 秒。
 	hard := time.Duration(c.cfg.Get().Task(config.TaskEmbedding).HardTimeout * float64(time.Second))
-	timeout := minPositive(hard, provider.TimeoutDuration())
+	timeout := config.MinPositive(hard, provider.TimeoutDuration())
 
 	out := make([][]float32, 0, len(texts))
 	for _, batch := range splitEmbedBatches(texts) {
@@ -238,13 +239,17 @@ func (c *Client) embedBatchOnce(ctx context.Context, provider *config.ProviderCo
 		return nil, fmt.Errorf("编码 embedding 请求失败: %w", err)
 	}
 
-	url := strings.TrimRight(provider.BaseURL, "/") + "/embeddings"
+	// base_url 规范化走 llm 包的唯一实现（补协议、去尾斜杠、
+	// 剥掉用户误粘的完整 /chat/completions 后缀）。
+	// 以前这里和 llm 的四处各自 TrimRight，用户把完整端点粘进
+	// base_url 时会拼出 .../embeddings/embeddings → 404。
+	url := llm.EmbeddingsEndpoint(provider.BaseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("构造 embedding 请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	applyAuth(req, provider)
+	config.ApplyAuth(req, provider)
 	for k, v := range provider.DefaultHeaders {
 		req.Header.Set(k, v)
 	}
@@ -393,53 +398,6 @@ func Unpack(b []byte) []float32 {
 		out[i] = math.Float32frombits(bits)
 	}
 	return out
-}
-
-// applyAuth 按 provider 配置附加鉴权头。
-//
-// header 值的拼接统一走 config.BuildAuthHeaderValue（与 llm 层共用同一语义，
-// 对齐参考实现 openai_compat.py 的 _build_auth_header_value）。
-func applyAuth(req *http.Request, p *config.ProviderConfig) {
-	authType := p.AuthType
-	if authType == "" {
-		authType = "bearer"
-	}
-	switch authType {
-	case "none":
-		// 不附加任何鉴权
-	case "header":
-		name := p.AuthHeaderName
-		if name == "" {
-			name = "Authorization"
-		}
-		req.Header.Set(name, config.BuildAuthHeaderValue(p.AuthHeaderPrefix, p.APIKey))
-	case "query":
-		q := req.URL.Query()
-		name := p.AuthQueryName
-		if name == "" {
-			name = "api_key"
-		}
-		q.Set(name, p.APIKey)
-		req.URL.RawQuery = q.Encode()
-	default:
-		// bearer 是默认方式。
-		req.Header.Set("Authorization", config.BuildAuthHeaderValue("Bearer", p.APIKey))
-	}
-}
-
-// minPositive 返回两个时长里较小且为正的那个，都为 0 时返回 0。
-// 与 internal/llm/client.go 的同名私有函数语义一致。
-func minPositive(a, b time.Duration) time.Duration {
-	switch {
-	case a <= 0:
-		return b
-	case b <= 0:
-		return a
-	case a < b:
-		return a
-	default:
-		return b
-	}
 }
 
 func providerName(m *config.ModelConfig) string {

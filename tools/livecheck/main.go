@@ -120,13 +120,8 @@ func main() {
 	registry := tool.NewRegistry()
 	registry.MustRegister(tool.NewReplyToolFunc(func() bool { return cfgStore.Get().Chat.EnableReplyAt }))
 	registry.MustRegister(tool.NewWaitTool())
-	registry.MustRegister(tool.NewStopTool())
 
-	filter, err := chat.NewFilter(nil, nil, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "创建过滤器失败: %v\n", err)
-		os.Exit(1)
-	}
+	filter := chat.NewFilter(nil, nil, nil)
 	filter.SetBotIDs([]string{"bot-openid"})
 
 	sender := &printSender{}

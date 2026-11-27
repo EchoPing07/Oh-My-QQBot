@@ -166,6 +166,13 @@ type messageRow struct {
 	UserID   string `json:"user_id"`
 	UserName string `json:"user_name"`
 	UserCard string `json:"user_card,omitempty"`
+	// Avatar 是发送者的头像地址，来自 additional["avatar_url"]。
+	//
+	// 来源是 internal/qq 的 codec（事件里带 author.avatar 时）与
+	// adapter（没带时按 OpenID 拼官方路由）。这里只是把它透出来 ——
+	// 拿不到就留空，前端退回首字头像（不要塞一个必然 404 的地址，
+	// 那会让每条消息都多一次失败的图片请求）。
+	Avatar string `json:"avatar,omitempty"`
 	// Text 是不含占位符的正文（只看 text 段）。
 	Text string `json:"text"`
 	// PlainText 是带占位的完整渲染，保留给需要全文检索类展示的地方。
@@ -312,6 +319,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 				// （而不是当成普通的「有人在引用」标记）。
 				row.IsQuoteTarget = row.ReplyTo != ""
 			}
+			// 头像：键名与 qq 侧写入共用 domain.AdditionalAvatarURL，
+			// 单侧笔误的表现是「头像永远是首字」。
+			row.Avatar = m.Additional[domain.AdditionalAvatarURL]
 			// 被引用正文快照。入站引用随事件下发，出站消息没有这个值。
 			row.QuotedText = m.Additional[domain.AdditionalQuotedText]
 			if s := m.Additional[domain.AdditionalQuotedSender]; s != "" {
@@ -954,7 +964,6 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"enable_reply_at":          s.cfg.Get().Chat.EnableReplyAt,
 			"debounce_mode":            s.cfg.Get().Chat.Timing.DebounceMode,
 			"talk_value":               s.cfg.Get().Chat.Timing.TalkValue,
-			"reply_trigger_mode":       s.cfg.Get().Chat.Timing.ReplyTriggerMode,
 		},
 		"memory": map[string]any{
 			"enabled":         s.cfg.Get().Memory.Enabled,

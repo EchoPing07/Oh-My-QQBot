@@ -413,6 +413,25 @@
       title: '详细设置', sub: '人格、聊天、回复、记忆、学习、运行参数',
       group: '配置管理', render: viewConfig,
     },
+    // 集成：把后端三套注册表（适配器驱动 / 插件 / 能力）显式摆出来。
+    //
+    // 为什么值得单开一页：这三套表后端早就落地了，但界面上一度
+    // 一个入口都没有 —— 启动日志里那句「能力接线情况 wired=3 total=104」
+    // 只有看日志的人知道，而「适配器」「插件」这两个词在界面上根本不存在，
+    // 于是用户看不懂它们是什么、更没法确认哪些能力真的接上了。
+    //
+    // 归在「配置管理」而不是新开「扩展集成」组：插件市场、安装 / 卸载 / 升级
+    // 我们都不做（编译期插件），只有一个入口就不该新开一组。
+    // 契约见 docs/integrations-contract.md 第 1 节。
+    integrations: {
+      title: '集成', sub: '适配器驱动、插件与能力接线',
+      group: '配置管理', render: viewIntegrations,
+      tabs: [
+        { id: 'adapters', label: '适配器' },
+        { id: 'plugins', label: '插件' },
+        { id: 'capabilities', label: '能力' },
+      ],
+    },
     models: {
       title: '模型', sub: '服务商、模型列表与功能任务分配',
       group: '配置管理', render: viewModels,
@@ -457,6 +476,7 @@
   const DEFAULT_TAB = {
     memory: 'recall', learning: 'expression',
     models: 'providers',
+    integrations: 'adapters',
   };
 
   // parseHash 拆出路由名与查询参数（#/memory?tab=profiles）。
@@ -761,10 +781,29 @@
     return sum % 6;
   }
 
-  // renderAvatar 造头像。isBot 时用空心描边区分。
-  function renderAvatar(name, isBot) {
+  // renderAvatar 造头像。
+  //
+  // 有真实头像地址（QQ 的 qlogo 路由，来自 additional.avatar_url）就显示图片，
+  // 没有就退回「名字首字 + 稳定配色」。isBot 时用空心描边区分。
+  //
+  // 为什么必须留首字兜底：头像地址要么来自平台事件、要么按 AppID 拼，
+  // 两者都可能拿不到（未配 AppID、平台没下发）。退回一个必然 404 的
+  // <img> 会让每条消息都多一次失败请求，浏览器控制台一片红。
+  // img 的 error 事件再兜一层：能拿到地址但图片真的挂了，仍然显示首字。
+  function renderAvatar(name, isBot, src) {
     const cls = 'avatar' + (isBot ? ' avatar-bot' : '') + ' tone-' + avatarTone(name);
-    return el('div', { class: cls, 'aria-hidden': 'true', text: msgInitial(name) });
+    const box = el('div', { class: cls, 'aria-hidden': 'true', text: msgInitial(name) });
+    if (!src) return box;
+
+    const img = el('img', { class: 'avatar-img', src, alt: '', loading: 'lazy' });
+    img.addEventListener('error', () => {
+      // 图片真的挂了：清掉 img 并把首字补回去，别留一个空方块。
+      img.remove();
+      box.textContent = msgInitial(name);
+    });
+    box.textContent = '';
+    box.append(img);
+    return box;
   }
 
   // renderMessage 把一条消息转成 DOM。
@@ -803,9 +842,10 @@
     });
 
     // 头像：合并时留一个等宽占位，保证气泡左边界仍然对齐。
+    // 第三个参数是后端透出的真实头像地址（m.avatar），没有就退回首字。
     row.append(sameAsPrev
       ? el('div', { class: 'avatar-gap', 'aria-hidden': 'true' })
-      : renderAvatar(who, isSelf));
+      : renderAvatar(who, isSelf, m.avatar));
 
     const main = el('div', { class: 'msg-main' });
 
@@ -1761,7 +1801,7 @@
     const text = (m.text || '').trim() || (m.plain_text || '').trim() || '…';
 
     const row = el('div', { class: 'talk-msg' + (mine ? ' mine' : '') });
-    const avatar = renderAvatar(name, m.is_self);
+    const avatar = renderAvatar(name, m.is_self, m.avatar);
     const col = el('div', { class: 'talk-col' },
       el('div', { class: 'talk-name', text: name }),
       el('div', { class: 'talk-bubble', text }),
@@ -3378,15 +3418,51 @@
       const intervalIn = el('input', { class: 'input', type: 'number', min: '1' });
       intervalIn.value = String(v.retry_interval || 3);
 
+      // 自定义鉴权位置：auth_type 选 header / query 时才有效。
+      //
+      // 这三个字段后端一直有、也一直能存，但界面上从来没有输入框 ——
+      // 于是「用自定义头鉴权的中转站」在 WebUI 里根本配不出来，
+      // 而每次在网页上保存一次厂商，后端还会把它们清空（已修：
+      // config/llm_edit.go 现在按「留空 = 保持原值」处理）。
+      // 不回显原值是为了不泄漏鉴权头内容，与 API Key 同一个契约。
+      const headerNameIn = el('input', {
+        class: 'input', placeholder: v.auth_header_name || '如 Authorization',
+      });
+      headerNameIn.value = v.auth_header_name || '';
+      const headerPrefixIn = el('input', {
+        class: 'input', type: 'password', autocomplete: 'new-password',
+        placeholder: v.has_auth_header_prefix ? '已配置，留空表示不修改' : '如 Bearer',
+      });
+      const queryNameIn = el('input', {
+        class: 'input', placeholder: v.auth_query_name || '如 key',
+      });
+      queryNameIn.value = v.auth_query_name || '';
+
+      // 只在 header / query 鉴权时显示对应输入框，避免干扰。
+      const headerRow = row('鉴权头名称', headerNameIn, 'auth_type=header 时使用');
+      const prefixRow = row('鉴权头前缀', headerPrefixIn, '留空保持原值；如 Bearer');
+      const queryRow = row('鉴权参数名', queryNameIn, 'auth_type=query 时使用');
+      const syncAuthRows = () => {
+        const t = authSel.value;
+        headerRow.style.display = t === 'header' ? '' : 'none';
+        prefixRow.style.display = t === 'header' ? '' : 'none';
+        queryRow.style.display = t === 'query' ? '' : 'none';
+      };
+      authSel.addEventListener('change', syncAuthRows);
+
       const form = el('form', { class: 'cfg-form narrow', novalidate: 'novalidate' },
         row('名称', nameIn, '模型引用的是这个名字，改名会自动更新引用'),
         row('Base URL', urlIn, ''),
         row('API Key', keyIn, v.has_api_key ? '留空保持原密钥' : '必填'),
         row('鉴权方式', authSel, ''),
+        headerRow,
+        prefixRow,
+        queryRow,
         row('超时（秒）', timeoutIn, ''),
         row('最大重试次数', retryIn, ''),
         row('重试间隔（秒）', intervalIn, ''),
       );
+      syncAuthRows();
 
       let clearKey = false;
       if (v.has_api_key) {
@@ -3418,6 +3494,9 @@
             name: nameIn.value.trim(),
             base_url: urlIn.value.trim(),
             auth_type: authSel.value,
+            auth_header_name: headerNameIn.value.trim(),
+            auth_header_prefix: headerPrefixIn.value,
+            auth_query_name: queryNameIn.value.trim(),
             timeout: Number(timeoutIn.value) || 0,
             max_retry: Number(retryIn.value) || 0,
             retry_interval: Number(intervalIn.value) || 0,
@@ -3475,14 +3554,56 @@
       const streamCb = el('input', { type: 'checkbox' });
       streamCb.checked = !!v.force_stream;
 
+      // 价格：算花费统计用，单位元 / M token。
+      //
+      // 必须给输入框，否则界面上永远填不了价格 —— 而「花费恒 0」
+      // 在用量页看起来像「模型免费」，没人会想到是「表单缺了字段」。
+      const priceInIn = el('input', {
+        class: 'input', type: 'number', step: '0.01', min: '0', placeholder: '0',
+      });
+      priceInIn.value = v.price_in == null ? '' : String(v.price_in);
+      const priceOutIn = el('input', {
+        class: 'input', type: 'number', step: '0.01', min: '0', placeholder: '0',
+      });
+      priceOutIn.value = v.price_out == null ? '' : String(v.price_out);
+
+      // 缓存命中价：**留空 = 按输入价的一半估算**，填 0 = 命中免费。
+      //
+      // 两种语义必须能分开，所以用「留空」而不是「0」表示未配置。
+      const cachePriceIn = el('input', {
+        class: 'input', type: 'number', step: '0.01', min: '0',
+        placeholder: '留空按输入价一半',
+      });
+      cachePriceIn.value = v.cache_price_in == null ? '' : String(v.cache_price_in);
+
+      // 不发送 temperature：推理模型（o1 系列、部分中转端点）
+      // 收到这个字段会直接 400。
+      const noTempCb = el('input', { type: 'checkbox' });
+      noTempCb.checked = v.send_temperature === false;
+
+      // 推理解析模式：多数情况下留「自动」即可。
+      const reasonSel = el('select', { class: 'input' },
+        el('option', { value: '', text: '自动（有原生推理就用，否则尝试 think 标签）' }),
+        el('option', { value: 'native', text: '只认原生 reasoning_content' }),
+        el('option', { value: 'think_tag', text: '只从正文里剥 think 标签' }),
+        el('option', { value: 'none', text: '全部丢弃（推理模型正文为空时用）' }),
+      );
+      reasonSel.value = v.reasoning_parse_mode || '';
+
       const form = el('form', { class: 'cfg-form narrow', novalidate: 'novalidate' },
         row('名称', nameIn, '任务里引用的是这个名字'),
         row('模型标识符', identIn, '填给服务商的那个字符串'),
         row('温度', tempIn, '留空沿用任务默认'),
         row('最大 Token', maxTokIn, '留空沿用任务默认'),
         row('向量维度', dimIn, '只有嵌入模型需要填'),
+        row('输入价（元/M token）', priceInIn, '用于用量页的花费统计'),
+        row('输出价（元/M token）', priceOutIn, '用于用量页的花费统计'),
+        row('缓存命中价', cachePriceIn, '留空按输入价一半估算；填 0 表示命中免费'),
+        row('推理解析', reasonSel, '推理模型里怎么取「思考过程」'),
         el('label', { class: 'cfg-check' }, visualCb, el('span', { text: '多模态（能看图）' })),
         el('label', { class: 'cfg-check' }, streamCb, el('span', { text: '强制流式输出' })),
+        el('label', { class: 'cfg-check' }, noTempCb,
+          el('span', { text: '不发送 temperature（推理模型常因此 400）' })),
       );
 
       const status = el('span', { class: 'cfg-status' });
@@ -3516,6 +3637,15 @@
             temperature: numOrNull(tempIn),
             max_tokens: numOrNull(maxTokIn),
             dimension: numOrNull(dimIn),
+            price_in: numOrNull(priceInIn) || 0,
+            price_out: numOrNull(priceOutIn) || 0,
+            // 缓存价必须保持「留空 = null」而不是 0：
+            // 0 是「命中免费」，null 才是「没配、按输入价一半估」。
+            cache_price_in: cachePriceIn.value.trim() === ''
+              ? null : numOrNull(cachePriceIn),
+            // 未勾选 = null（默认发送），勾选 = false（不发送）。
+            send_temperature: noTempCb.checked ? false : null,
+            reasoning_parse_mode: reasonSel.value,
           },
         }).catch((err) => {
           status.textContent = '保存失败：' + err.message;
@@ -3911,7 +4041,16 @@
     { slug: 'emoji', section: '表情包', title: '表情包', help: '收藏与发送' },
     { slug: 'learning', section: '学习', title: '学习', help: '表达与黑话' },
     { slug: 'keywords', title: '关键词', help: '命中后追加提示' },
-    { slug: 'command', section: '命令', title: '命令', help: '绑定命令的管理员' },
+    // 「命令」一节在 v1.4.8 对齐后已经空了：原来它只有
+    // qq.assign_admin_ids 一个字段，护着 /assign_id 与 /assign_group_id
+    // 两个命令；那两个命令整套删掉之后，字段与分区一起消失。
+    // 映射里留着会让导航多出一个点进去什么都没有的空节。
+    //
+    // 群管理是随 v1.4.8 新增的真实分区（禁言/撤回/踢人 + 三个限制），
+    // 原来漏了它 —— 表现是这 7 个字段在界面上完全不可达，
+    // 只能改 config.toml。uicheck 的「二级导航有 14 项」抓到了这个
+    // （实际 15 项：14 项映射 + 1 项兜底生成的「群管理」）。
+    { slug: 'admin', section: '群管理', title: '群管理', help: '禁言、撤回、移出成员' },
     { slug: 'runtime', section: '运行', title: '运行', help: '日志、保留期、端口' },
     { slug: 'info', title: '信息', help: '只读信息与文件路径' },
   ];
@@ -4425,6 +4564,361 @@
       }
     }
     return patch;
+  }
+
+  /* ===================== 集成（适配器 / 插件 / 能力） =====================
+   *
+   * 后端有三套注册表：adapter.Registry（驱动）、plugin.Registry（插件）、
+   * capability（104 项能力清单）。它们以前只在启动日志里露一行
+   * 「能力接线情况 wired=3 total=104」，界面上一个入口都没有 ——
+   * 于是「适配器」「插件」这两个概念在用户眼里根本不存在，更没法
+   * 确认哪些能力真的接上了。
+   *
+   * 这一页**只读**：驱动与插件都是编译期注册的，运行时既装不了也卸不了，
+   * 所以不给「启用 / 停用」这种假开关。要改只有两种方式 ——
+   * 改代码注册，或改配置文件（那在「详细设置」页）。
+   *
+   * 字段口径全部照 docs/integrations-contract.md，不在这里二次加工：
+   * route_key / dedupe_scope 直接用后端 RouteKey.String() 的输出，
+   * 前端不重新拼 —— 拼法一旦有两处，两处就一定会不一致。
+   */
+
+  // 插件状态的中文标签。取值与 plugin.State 常量逐字一致（契约第 2 节），
+  // 这里只负责翻译显示，不改变字段与变量名。
+  const PLUGIN_STATE_LABEL = {
+    discovered: '已发现',
+    loaded: '已加载',
+    ready: '就绪',
+    failed: '加载失败',
+    unloaded: '已卸载',
+  };
+
+  // pluginStateTag 造状态徽章：ready 绿、failed 红、其它灰。
+  //
+  // 只有 ready 的插件组件真的生效了，所以绿色不能滥发 ——
+  // 「已加载」看起来也像成功，但它表示注册表收下了、还没就绪。
+  function pluginStateTag(state) {
+    const s = String(state || '');
+    const cls = s === 'ready' ? 'tag-ok' : (s === 'failed' ? 'tag-bad' : 'tag-off');
+    return el('span', {
+      class: 'tag ' + cls,
+      // 原始取值留在 title 里：中文标签给人看，排查时要认后端那个词。
+      title: 'state: ' + (s || '(空)'),
+      text: PLUGIN_STATE_LABEL[s] || s || '未知',
+    });
+  }
+
+  // 组件类型的中文名。契约要求按 component_type 分组显示，
+  // 它是协议层标识（TOOL / COMMAND / …），所以中文名后面跟着原值。
+  const COMPONENT_TYPE_LABEL = {
+    TOOL: '工具',
+    COMMAND: '命令',
+    HOOK_HANDLER: '钩子',
+    EVENT_HANDLER: '事件处理器',
+    ADAPTER: '适配器',
+  };
+
+  function componentTypeLabel(t) {
+    const s = String(t || '');
+    if (!s) return '未标注类型';
+    const label = COMPONENT_TYPE_LABEL[s];
+    return label ? `${label}（${s}）` : s;
+  }
+
+  // chat_scope 的中文名：all / group / private（契约与 plugin.ChatScope 一致）。
+  const CHAT_SCOPE_LABEL = { all: '全部会话', group: '仅群聊', private: '仅私聊' };
+
+  function chatScopeLabel(s) {
+    const v = String(s || '');
+    // 空值按后端语义视为 all（plugin.ChatScope.Normalized）。
+    if (!v) return CHAT_SCOPE_LABEL.all;
+    return CHAT_SCOPE_LABEL[v] || v;
+  }
+
+  // capGroupOf 取能力名的分组 = 点号前那一段。
+  //
+  // 必须与后端的分组口径逐字一致：契约第 2 节规定 groups 就是这么切出来的。
+  // 前端若自己换一种切法（比如按第二个点号），逐项明细会和组头计数对不上。
+  function capGroupOf(name) {
+    const s = String(name || '');
+    const i = s.indexOf('.');
+    return i < 0 ? s : s.slice(0, i);
+  }
+
+  async function viewIntegrations(host, actions, params) {
+    const tab = routeTab('integrations', params || new URLSearchParams());
+
+    actions.append(el('button', {
+      class: 'btn btn-outline btn-sm',
+      onclick: () => navigate(),
+    }, icon('refresh'), '刷新'));
+
+    host.append(el('div', { class: 'page' }, skeleton(4, 72)));
+
+    // 三个页签共用同一次请求：三块数据都在这一个响应里，
+    // 切页签只换渲染函数，不重新打接口（也就不会闪一下骨架屏）。
+    let data;
+    try {
+      data = await api('/api/integrations');
+    } catch (err) {
+      clear(host).append(el('div', { class: 'page' }, errorState(err, () => navigate())));
+      return;
+    }
+
+    const page = el('div', { class: 'page' });
+    clear(host).append(page);
+
+    const renderers = {
+      adapters: renderIntegrationsAdapters,
+      plugins: renderIntegrationsPlugins,
+      capabilities: renderIntegrationsCapabilities,
+    };
+    (renderers[tab] || renderIntegrationsAdapters)(page, data);
+  }
+
+  /* ---------- 页签 1：适配器 ---------- */
+
+  function renderIntegrationsAdapters(page, data) {
+    const wrap = data.adapters || {};
+    const items = wrap.items || [];
+    const total = wrap.total == null ? items.length : wrap.total;
+
+    // 顶部这一句是整页存在的理由：用户看不懂「适配器」是因为
+    // 没人告诉他加一个平台到底要动什么。
+    page.append(notice('加平台 = 加一个 adapter.Driver 实现 + 注册一行，不动 router/agent。'));
+
+    const list = el('div', { class: 'intg-list' });
+    page.append(el('div', { class: 'section' },
+      el('div', { class: 'section-head' },
+        el('h3', { text: '适配器驱动' }),
+        el('span', { class: 'meta', text: `共 ${fmtNum(total)} 个` }),
+      ),
+      list,
+      el('p', { class: 'hint' },
+        '驱动是「平台」这一侧的接缝：收消息、发消息、解析事件都在驱动内部完成。'
+        + 'router 与 agent 只面向 adapter.Driver 接口，不知道下面接的是哪个平台 —— '
+        + '这就是加平台不用改它们的原因。'),
+    ));
+
+    if (!items.length) {
+      list.append(emptyState('一个驱动都没有注册。机器人现在收不到任何平台的消息。'));
+      return;
+    }
+
+    for (const a of items) {
+      const head = el('div', { class: 'intg-card-head' },
+        el('span', { class: 'intg-title', text: a.driver_id || '(未命名驱动)' }),
+        el('div', { class: 'intg-badges' },
+          el('span', { class: 'tag', title: 'kind: ' + (a.kind || ''),
+            text: '类型 ' + (a.kind || '未知') }),
+          el('span', { class: 'tag', title: 'platform: ' + (a.platform || ''),
+            text: '平台 ' + (a.platform || '未知') }),
+          // primary 表示「在该驱动自己那条路由键上优先级最高」。
+          // 当前只有一个驱动，所以恒为真；加第二个驱动时这一枚才有区分度。
+          a.primary ? el('span', { class: 'tag', text: '主驱动' }) : null,
+        ),
+      );
+
+      const rows = el('div', { class: 'intg-rows' },
+        el('div', { class: 'intg-row' },
+          el('span', { class: 'intg-row-k', text: '账号' }),
+          // account_id 为空 = 这个驱动不绑定单一账号（收全量）。
+          el('span', {
+            class: a.account_id ? 'intg-row-v mono' : 'intg-row-v dim',
+            text: a.account_id || '不限账号',
+          }),
+        ),
+        el('div', { class: 'intg-row' },
+          el('span', { class: 'intg-row-k', text: '路由键' }),
+          el('span', { class: 'intg-row-v mono', text: a.route_key || '—' }),
+        ),
+        el('div', { class: 'intg-row' },
+          el('span', { class: 'intg-row-k', text: '去重作用域' }),
+          el('span', { class: 'intg-row-v mono', text: a.dedupe_scope || '—' }),
+        ),
+      );
+
+      // 以下三项是「排查时才看」的补充信息，放脚注而不是主行，
+      // 免得三行关键信息被压下去。
+      const foot = el('div', { class: 'intg-foot' });
+      foot.append(el('span', { text: '优先级 ' + fmtNum(a.priority == null ? 0 : a.priority) }));
+      if (a.scope) foot.append(el('span', { text: '作用域 ' + a.scope }));
+      if (a.plugin_id) foot.append(el('span', { text: '来源插件 ' + a.plugin_id }));
+
+      list.append(el('div', { class: 'intg-card' }, head, rows, foot));
+    }
+  }
+
+  /* ---------- 页签 2：插件 ---------- */
+
+  function renderIntegrationsPlugins(page, data) {
+    const wrap = data.plugins || {};
+    const items = wrap.items || [];
+    const total = wrap.total == null ? items.length : wrap.total;
+
+    const list = el('div', { class: 'intg-list' });
+    page.append(el('div', { class: 'section' },
+      el('div', { class: 'section-head' },
+        el('h3', { text: '插件' }),
+        el('span', { class: 'meta', text: `共 ${fmtNum(total)} 个` }),
+      ),
+      list,
+      el('p', { class: 'hint' },
+        '插件是编译进主程序的 Go 包，启动时注册，没有运行时安装与卸载 —— '
+        + '所以这一页只读。只有状态为「就绪」的插件，它声明的组件才真的生效；'
+        + '「已加载」只是注册表收下了，还没就绪。'),
+    ));
+
+    if (!items.length) {
+      list.append(emptyState('一个插件都没有注册。'));
+      return;
+    }
+
+    for (const p of items) {
+      const comps = p.components || [];
+      const card = el('div', { class: 'intg-card' },
+        el('div', { class: 'intg-card-head' },
+          el('span', { class: 'intg-name', text: p.name || p.id || '未命名插件' }),
+          el('span', { class: 'intg-meta', text: [p.id || '', p.version ? 'v' + p.version : '']
+            .filter(Boolean).join(' · ') }),
+          el('span', { class: 'spacer' }),
+          pluginStateTag(p.state),
+        ),
+      );
+
+      // 失败原因是这张卡上唯一需要用户处理的信息，所以紧跟标题、
+      // 用警戒色单独一块，不能混进下面的组件列表里。
+      if (p.state === 'failed') {
+        card.append(el('div', { class: 'intg-err', text: p.error || '(插件没有给出失败原因)' }));
+      }
+
+      // 按 component_type 分组：同一个插件将来可能同时声明 TOOL 与 COMMAND，
+      // 类型是契约的一部分，不分组就分不清哪个组件属于哪类。
+      const byType = new Map();
+      for (const c of comps) {
+        const t = String(c.component_type || '');
+        if (!byType.has(t)) byType.set(t, []);
+        byType.get(t).push(c);
+      }
+
+      if (!byType.size) {
+        card.append(el('p', { class: 'hint', text: '这个插件没有声明任何组件。' }));
+      } else {
+        for (const [type, group] of byType) {
+          const rows = el('div', { class: 'intg-comp-list' });
+          for (const c of group) {
+            // 描述不进正文：组件一多，每行两段文字会糊成一片。
+            // 挂 title，需要时 hover 看原文。
+            rows.append(el('div', { class: 'intg-comp', title: c.description || '' },
+              el('span', { class: 'intg-comp-name', text: c.name || '(未命名)' }),
+              el('span', { class: 'intg-scope', text: chatScopeLabel(c.chat_scope) }),
+            ));
+          }
+          card.append(el('div', { class: 'intg-comp-group' },
+            el('div', { class: 'intg-comp-head' },
+              el('span', { text: componentTypeLabel(type) }),
+              el('span', { class: 'dim', text: `${fmtNum(group.length)} 个` }),
+            ),
+            rows,
+          ));
+        }
+
+        card.append(el('div', { class: 'intg-foot' },
+          el('span', {
+            text: '组件 ' + fmtNum(p.component_count == null ? comps.length : p.component_count) + ' 个',
+          }),
+        ));
+      }
+
+      list.append(card);
+    }
+  }
+
+  /* ---------- 页签 3：能力 ---------- */
+
+  function renderIntegrationsCapabilities(page, data) {
+    const caps = data.capabilities || {};
+    const total = Number(caps.total || 0);
+    const wired = Number(caps.wired_count || 0);
+    const wiredNames = caps.wired || [];
+    const unwiredNames = caps.unwired || [];
+    const groups = caps.groups || [];
+    // 分母为 0 时（后端空表）不能算出 NaN，宽度会变成 "NaN%" 而整条不见。
+    const pct = total > 0 ? (wired / total) * 100 : 0;
+    const left = Math.max(0, total - wired);
+
+    const summary = el('div', { class: 'intg-cap-summary' },
+      el('div', { class: 'intg-cap-num' },
+        '已接线 ' + fmtNum(wired),
+        el('small', { text: ' / 共 ' + fmtNum(total) }),
+      ),
+      el('div', { class: 'intg-cap-bar' },
+        el('div', { class: 'intg-cap-fill', style: `width:${pct.toFixed(2)}%` }),
+      ),
+      el('div', { class: 'intg-cap-sub',
+        text: `接线率 ${pct.toFixed(1)}% · 未接线 ${fmtNum(left)} 项 · ${fmtNum(groups.length)} 组` }),
+    );
+
+    page.append(el('div', { class: 'section' }, summary));
+
+    const groupsBox = el('div', { class: 'intg-groups' });
+    page.append(el('div', { class: 'section' },
+      el('div', { class: 'section-head' },
+        el('h3', { text: '按分组' }),
+        el('span', { class: 'meta', text: `${fmtNum(groups.length)} 组` }),
+      ),
+      groupsBox,
+    ));
+
+    if (!groups.length) {
+      groupsBox.append(emptyState('能力清单为空，后端可能没有注册任何能力。'));
+    }
+
+    // 逐项明细来自 wired / unwired 两个平铺数组，按同一个分组口径归队。
+    // 顺序照后端给的顺序，不排序 —— 契约第 2 节明确要求按注册顺序，
+    // 排成字典序后人工核对会和参考实现对不上。
+    for (const g of groups) {
+      const name = String(g.group || '');
+      const gWired = Number(g.wired || 0);
+      const gTotal = Number(g.total || 0);
+
+      const body = el('div', { class: 'intg-caps' });
+      let listed = 0;
+      for (const n of wiredNames) {
+        if (capGroupOf(n) !== name) continue;
+        body.append(el('span', { class: 'intg-cap intg-cap-on', text: n }));
+        listed++;
+      }
+      for (const n of unwiredNames) {
+        if (capGroupOf(n) !== name) continue;
+        body.append(el('span', { class: 'intg-cap intg-cap-off', text: n }));
+        listed++;
+      }
+      if (!listed) {
+        // 组头有计数、明细却没有对应条目：说明后端两处口径不一致。
+        // 明说一句，别让用户以为是前端漏渲染。
+        body.append(el('span', { class: 'intg-cap intg-cap-off', text: '这一组没有逐项明细' }));
+      }
+
+      const det = el('details', { class: 'intg-group' },
+        el('summary', { class: 'intg-group-head' },
+          el('span', { class: 'intg-group-name', text: name || '(未分组)' }),
+          el('span', { class: 'spacer' }),
+          el('span', { class: 'intg-group-count', text: `${fmtNum(gWired)} / ${fmtNum(gTotal)}` }),
+        ),
+        body,
+      );
+      // 已接线过东西的组默认展开：用户来这一页就是看「哪些接上了」，
+      // 104 项全展开会把真正接上的那几项淹掉。
+      det.open = gWired > 0;
+      groupsBox.append(det);
+    }
+
+    // 这句是能力页的核心信息，不能省：未接线不是「还没做」，
+    // 而是「调了会拿到明确错误」。两者对使用者的含义完全不同。
+    page.append(el('p', { class: 'hint' },
+      '未接线的能力在插件调用时返回明确的未接线错误，不会伪造成功。'
+      + '接线是后端注册能力端口时完成的事，不是配置项，界面上开关不了。'));
   }
 
   /* ===================== 日志 ===================== */

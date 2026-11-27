@@ -3,7 +3,6 @@
 package logx
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -118,23 +117,6 @@ type Options struct {
 type Logger struct {
 	*slog.Logger
 	name string
-}
-
-// With 返回带字段的子 logger。
-func (l *Logger) With(args ...any) *Logger {
-	return &Logger{Logger: l.Logger.With(args...), name: l.name}
-}
-
-// Named 返回带名字的子 logger。
-//
-// 名字以 `.` 派生（agent.loop → agent.loop.sub），不会叠出两个 logger= 字段：
-// handler 把 `logger` 属性当名字状态而不是普通字段，后设置的生效。
-func (l *Logger) Named(name string) *Logger {
-	full := name
-	if l.name != "" {
-		full = l.name + "." + name
-	}
-	return &Logger{Logger: l.Logger.With("logger", full), name: full}
 }
 
 var (
@@ -363,11 +345,10 @@ func Get(name string) *Logger {
 	return &Logger{Logger: base.With("logger", name), name: name}
 }
 
-// Debug/Info/Warn/Error 是便捷函数，使用默认 logger。
+// Debug/Info/Error 是便捷函数，使用默认 logger。
 
 func Debug(msg string, args ...any) { Get("").Logger.Debug(msg, args...) }
 func Info(msg string, args ...any)  { Get("").Logger.Info(msg, args...) }
-func Warn(msg string, args ...any)  { Get("").Logger.Warn(msg, args...) }
 func Error(msg string, args ...any) { Get("").Logger.Error(msg, args...) }
 
 // Close 关闭日志文件。
@@ -435,20 +416,4 @@ func (w *consoleWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
-}
-
-// contextKey 用于把字段塞到 context 里。
-type contextKey struct{}
-
-// WithContext 把 logger 放进 context，方便跨层传递。
-func WithContext(ctx context.Context, l *Logger) context.Context {
-	return context.WithValue(ctx, contextKey{}, l)
-}
-
-// FromContext 取出 context 里的 logger，没有则返回默认。
-func FromContext(ctx context.Context) *Logger {
-	if l, ok := ctx.Value(contextKey{}).(*Logger); ok {
-		return l
-	}
-	return Get("")
 }
