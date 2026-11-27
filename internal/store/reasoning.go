@@ -110,9 +110,6 @@ func (r *ReasoningRepo) Save(ctx context.Context, rec *ReasoningRecord) error {
 		return err
 	}
 	// 回填自增 ID：工具执行记录要挂到它所属的 Planner round 上（Parent）。
-	if id, idErr := res.LastInsertId(); idErr == nil {
-		rec.ID = id
-	}
 	rec.ID, _ = res.LastInsertId()
 	return nil
 }
@@ -193,9 +190,29 @@ func (r *ReasoningRepo) InRange(ctx context.Context, sessionID string, fromMS, t
 	return out, rows.Err()
 }
 
-// Cleanup 删除某时刻之前的推理记录。
+// Cleanup 删除某时刻之前的推理记录。before 是**秒级时间戳**（保留旧签名）。
+//
+// 为什么签名不改成毫秒：调用方（app/retention.go）算出来的 cutoff 是
+// time.Time，秒级已经够用；改成毫秒会让「跨包的时间单位」多一层约定，
+// 而这里唯一需要的只是别混用两列 —— 过滤走秒列 created_at，
+// 与手工查库时看到的 created_at 口径一致。
 func (r *ReasoningRepo) Cleanup(ctx context.Context, before int64) (int64, error) {
 	res, err := r.db.sql.ExecContext(ctx, `DELETE FROM reasoning_records WHERE created_at < ?`, before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// CleanupBeforeMS 删除某毫秒时刻之前的推理记录。beforeMS 是**毫秒级时间戳**。
+//
+// 与 Cleanup 的区别：这条按毫秒列过滤，边界更精确。保留期清理用哪一条
+// 都对（cutoff 是天级），但「按毫秒取」与时间线的展示口径一致 ——
+// 同一秒里既有该删的也有该留的记录时，只有毫秒能区分。
+func (r *ReasoningRepo) CleanupBeforeMS(ctx context.Context, beforeMS int64) (int64, error) {
+	res, err := r.db.sql.ExecContext(ctx,
+		`DELETE FROM reasoning_records
+		 WHERE COALESCE(NULLIF(created_at_ms, 0), created_at * 1000) < ?`, beforeMS)
 	if err != nil {
 		return 0, err
 	}

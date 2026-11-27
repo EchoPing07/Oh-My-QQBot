@@ -41,7 +41,7 @@ func TestMessageRepoSaveAndSegmentsRoundTrip(t *testing.T) {
 	m := newMessage("m-1", "s-1", "platform-1", 1000)
 	m.Segments = []domain.Segment{
 		domain.Text("看这个图 "),
-		domain.Image("https://example.com/a.png"),
+		domain.Segment{Type: domain.SegmentImage, URL: "https://example.com/a.png"},
 		domain.At("123456", "小明"),
 		domain.Reply("platform-0"),
 		{Type: domain.SegmentImage, URL: "https://example.com/b.png", MimeType: "image/png"},
@@ -177,9 +177,18 @@ func TestMessageRepoSameTimestampOrderIsStable(t *testing.T) {
 	}
 }
 
-// TestMessageRepoSaveIsIdempotentOnID 防的是：同一条消息被重复投递时
-// 触发主键冲突报错，或把已有行覆盖成新值。
-func TestMessageRepoSaveIsIdempotentOnID(t *testing.T) {
+// TestMessageRepoSaveConflictKeepsOriginalFields 防的是：同一条消息被重复投递时
+// 触发主键冲突报错，或把**原始字段**（正文/时间/发送者）覆盖成第二次的值。
+//
+// 冲突语义的完整规定见 Save 的注释：
+//   - 后补字段（additional / ref_msg_idx / user_card_name / group_name / account_id）
+//     非空覆盖空；
+//   - 原始字段（正文、时间、user_id、is_* 标记）**永不改写**。
+//
+// 为什么原始字段不能覆盖：重投递时事件里可能缺字段（QQ 的 group_card 恒为空、
+// 重连后的补偿事件可能不带正文）。一旦允许覆盖，就会把好数据换成空数据
+// 或换成不同内容，而这个损失在界面上完全看不出来。
+func TestMessageRepoSaveConflictKeepsOriginalFields(t *testing.T) {
 	repo := openTestDB(t).Messages()
 	ctx := t.Context()
 
@@ -189,8 +198,12 @@ func TestMessageRepoSaveIsIdempotentOnID(t *testing.T) {
 		t.Fatalf("首次 Save 失败: %v", err)
 	}
 
+	// 第二次：正文、时间、发送者都换掉，且 GroupName 也是空的
+	// （模拟重投递缺字段）。
 	second := newMessage("dup", "s-1", "pm-dup", 2000)
 	second.PlainText = "覆盖内容"
+	second.UserName = "另一个人"
+	second.GroupName = ""
 	if err := repo.Save(ctx, second); err != nil {
 		t.Fatalf("重复 Save 不应报错: %v", err)
 	}
@@ -207,7 +220,128 @@ func TestMessageRepoSaveIsIdempotentOnID(t *testing.T) {
 		t.Fatalf("ByMessageID 失败: %v", err)
 	}
 	if got.PlainText != "原始内容" {
-		t.Errorf("重复 Save 覆盖了已有行: PlainText = %q", got.PlainText)
+		t.Errorf("正文被覆盖: PlainText = %q，期望「原始内容」", got.PlainText)
+	}
+	if got.UserName != "测试用户" {
+		t.Errorf("发送者被覆盖: UserName = %q，期望「测试用户」", got.UserName)
+	}
+	if got.ReceivedAt.Unix() != 1000 {
+		t.Errorf("时间被覆盖: ReceivedAt = %d，期望 1000", got.ReceivedAt.Unix())
+	}
+	// GroupName 第二次传空 → 必须保留第一次的值（非空覆盖空的反向：
+	// 空不能覆盖非空）。
+	if got.GroupName != "测试群" {
+		t.Errorf("GroupName 被空值覆盖: %q，期望「测试群」", got.GroupName)
+	}
+}
+
+// TestMessageRepoSaveConflictWritesBackLateFields 是本轮修的核心回归：
+// 第二次 Save 补上后补字段（quoted_sender / ref_msg_idx / user_card_name /
+// account_id / additional）时必须真的写进去。
+//
+// 旧实现是 ON CONFLICT(id) DO NOTHING，于是 router/hub.go 的
+// fillQuotedSender 那次回写被**永久静默丢弃** ——
+// 表现是重启后恢复的上下文里「回复了谁」永远是空的，日志里一个字都没有。
+//
+// 场景完全按生产路径复现：
+//  1. 入站消息先落库（此时还不知道被引消息是谁发的）；
+//  2. 反查拿到发送者，塞进 Additional 后第二次 Save。
+func TestMessageRepoSaveConflictWritesBackLateFields(t *testing.T) {
+	repo := openTestDB(t).Messages()
+	ctx := t.Context()
+
+	// 第一次：只有平台给的原始信息，没有 quoted_sender。
+	first := newMessage("m-q", "s-1", "pm-q", 1000)
+	first.Additional = map[string]string{
+		domain.AdditionalRefMsgIdx: "REFIDX_abc",
+	}
+	if err := repo.Save(ctx, first); err != nil {
+		t.Fatalf("首次 Save 失败: %v", err)
+	}
+
+	// 第二次：反查到了被引消息的发送者，同时补上群名片 / 账号 / 引用索引。
+	// 注意正文不带（模拟回写时只构造了要补的字段）。
+	second := newMessage("m-q", "s-1", "pm-q", 1000)
+	second.PlainText = "" // 回写路径不带正文
+	second.Additional = map[string]string{
+		domain.AdditionalRefMsgIdx:    "REFIDX_abc",
+		domain.AdditionalQuotedSender: "小明",
+	}
+	second.UserCardName = "小明的群名片"
+	second.AccountID = "bot-acct"
+	second.RefMsgIdx = "REFIDX_self"
+	if err := repo.Save(ctx, second); err != nil {
+		t.Fatalf("回写 Save 失败: %v", err)
+	}
+
+	got, err := repo.ByMessageID(ctx, "pm-q")
+	if err != nil {
+		t.Fatalf("ByMessageID 失败: %v", err)
+	}
+	if got.Additional[domain.AdditionalQuotedSender] != "小明" {
+		t.Errorf("quoted_sender 没有写回: Additional = %v", got.Additional)
+	}
+	// 第一次写进去的 msg_idx 不能被第二次整串替换掉。
+	if got.Additional[domain.AdditionalRefMsgIdx] != "REFIDX_abc" {
+		t.Errorf("additional 里的旧键丢了: %v", got.Additional)
+	}
+	if got.UserCardName != "小明的群名片" {
+		t.Errorf("user_card_name 没有写回: %q", got.UserCardName)
+	}
+	if got.AccountID != "bot-acct" {
+		t.Errorf("account_id 没有写回: %q", got.AccountID)
+	}
+	if got.RefMsgIdx != "REFIDX_self" {
+		t.Errorf("ref_msg_idx 没有写回: %q", got.RefMsgIdx)
+	}
+	// 回写时正文是空的，但第一次的正文必须还在（原始字段不被空覆盖）。
+	if got.PlainText != "你好 世界" {
+		t.Errorf("回写把正文清空了: %q", got.PlainText)
+	}
+}
+
+// TestMessageRepoSaveConflictDoesNotBlankWithEmptyValues 防：
+// 第二次 Save 带着**空值**的后补字段时把库里已有的值清空。
+//
+// 这是「非空覆盖空」的反面，比「写不进去」更危险：数据没了而且不报错。
+func TestMessageRepoSaveConflictDoesNotBlankWithEmptyValues(t *testing.T) {
+	repo := openTestDB(t).Messages()
+	ctx := t.Context()
+
+	first := newMessage("m-e", "s-1", "pm-e", 1000)
+	first.Additional = map[string]string{domain.AdditionalQuotedSender: "小红"}
+	first.UserCardName = "小红的名片"
+	first.AccountID = "acct-1"
+	first.RefMsgIdx = "REFIDX_1"
+	if err := repo.Save(ctx, first); err != nil {
+		t.Fatalf("首次 Save 失败: %v", err)
+	}
+
+	// 第二次所有后补字段都是空的（重连补偿事件常见形态）。
+	second := newMessage("m-e", "s-1", "pm-e", 1000)
+	second.Additional = map[string]string{domain.AdditionalQuotedSender: ""}
+	second.UserCardName = ""
+	second.AccountID = ""
+	second.RefMsgIdx = ""
+	if err := repo.Save(ctx, second); err != nil {
+		t.Fatalf("重复 Save 失败: %v", err)
+	}
+
+	got, err := repo.ByMessageID(ctx, "pm-e")
+	if err != nil {
+		t.Fatalf("ByMessageID 失败: %v", err)
+	}
+	if got.Additional[domain.AdditionalQuotedSender] != "小红" {
+		t.Errorf("空值把 quoted_sender 清掉了: %v", got.Additional)
+	}
+	if got.UserCardName != "小红的名片" {
+		t.Errorf("空值把 user_card_name 清掉了: %q", got.UserCardName)
+	}
+	if got.AccountID != "acct-1" {
+		t.Errorf("空值把 account_id 清掉了: %q", got.AccountID)
+	}
+	if got.RefMsgIdx != "REFIDX_1" {
+		t.Errorf("空值把 ref_msg_idx 清掉了: %q", got.RefMsgIdx)
 	}
 }
 

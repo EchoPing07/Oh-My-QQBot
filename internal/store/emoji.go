@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/tokenize"
@@ -31,23 +30,43 @@ type Emoji struct {
 	SourceSession string `json:"source_session"`
 	SourceUser    string `json:"source_user"`
 	UsageCount    int    `json:"usage_count"`
-	LastUsedAt    int64  `json:"last_used_at"`
-	CreatedAt     int64  `json:"created_at"`
+	// LastUsedAt / CreatedAt 是秒级时间戳。
+	//
+	// 这两个字段对外仍然是秒（前端 fmtAgo 按秒算），毫秒只在库内
+	// 用于排序与去重（见 lastUsedMS / createdMS 的说明）。
+	LastUsedAt int64 `json:"last_used_at"`
+	CreatedAt  int64 `json:"created_at"`
+	// LastUsedMS / CreatedMS 是毫秒时间戳，只用于库内排序。
+	// 不导出 JSON：前端已有秒口径，多输出一份容易两处不一致。
+	LastUsedMS int64 `json:"-"`
+	CreatedMS  int64 `json:"-"`
 }
+
+// emojiColumns 是读取表情包的列清单。
+//
+// 抽成常量：emoji 有五处 SELECT，漏一列的表现是「某个字段永远是零值」，
+// 编译期完全看不出来（messages 表踩过，见 AGENTS 存储层欠账第 2 条）。
+const emojiColumns = `id, file_hash, file_path, description, source_session,
+	source_user, usage_count, last_used_at, created_at, last_used_ms, created_at_ms`
 
 // Save 写入表情包元数据并同步 FTS 索引。
 //
 // 已存在（file_hash 相同）时返回 false，调用方据此避免重复下载落盘。
 func (r *EmojiRepo) Save(ctx context.Context, e *Emoji) (bool, error) {
 	created := false
+	createdMS := e.CreatedMS
+	if createdMS <= 0 {
+		createdMS = e.CreatedAt * 1000
+	}
 	err := r.db.tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO emojis (
 				file_hash, file_path, description, source_session,
-				source_user, created_at
-			) VALUES (?,?,?,?,?,?)
+				source_user, created_at, created_at_ms
+			) VALUES (?,?,?,?,?,?,?)
 			ON CONFLICT(file_hash) DO NOTHING
-		`, e.FileHash, e.FilePath, e.Description, e.SourceSession, e.SourceUser, e.CreatedAt)
+		`, e.FileHash, e.FilePath, e.Description, e.SourceSession, e.SourceUser,
+			e.CreatedAt, createdMS)
 		if err != nil {
 			return err
 		}
@@ -117,7 +136,8 @@ func (r *EmojiRepo) Search(ctx context.Context, query string, limit int) ([]*Emo
 	// 同 memory.go：FTS5 的 MATCH 与 bm25() 都要求完整表名，不能用别名。
 	rows, err := r.db.sql.QueryContext(ctx, `
 		SELECT e.id, e.file_hash, e.file_path, e.description, e.source_session,
-		       e.source_user, e.usage_count, e.last_used_at, e.created_at
+		       e.source_user, e.usage_count, e.last_used_at, e.created_at,
+		       e.last_used_ms, e.created_at_ms
 		FROM emoji_fts
 		JOIN emojis e ON e.id = emoji_fts.rowid
 		WHERE emoji_fts.tokens MATCH ?
@@ -148,8 +168,7 @@ func (r *EmojiRepo) Random(ctx context.Context, limit int) ([]*Emoji, error) {
 		limit = 10
 	}
 	rows, err := r.db.sql.QueryContext(ctx, `
-		SELECT id, file_hash, file_path, description, source_session,
-		       source_user, usage_count, last_used_at, created_at
+		SELECT `+emojiColumns+`
 		FROM emojis ORDER BY RANDOM() LIMIT ?
 	`, limit)
 	if err != nil {
@@ -171,8 +190,7 @@ func (r *EmojiRepo) Random(ctx context.Context, limit int) ([]*Emoji, error) {
 // GetByHash 按内容哈希取表情包。
 func (r *EmojiRepo) GetByHash(ctx context.Context, hash string) (*Emoji, error) {
 	row := r.db.sql.QueryRowContext(ctx, `
-		SELECT id, file_hash, file_path, description, source_session,
-		       source_user, usage_count, last_used_at, created_at
+		SELECT `+emojiColumns+`
 		FROM emojis WHERE file_hash = ?
 	`, hash)
 	e, err := scanEmoji(row)
@@ -196,65 +214,36 @@ func (r *EmojiRepo) ExistingHashes(ctx context.Context, hashes []string) (map[st
 		return out, nil
 	}
 
-	uniq := make([]string, 0, len(hashes))
-	seen := make(map[string]struct{}, len(hashes))
-	for _, h := range hashes {
-		if h == "" {
-			continue
-		}
-		if _, ok := seen[h]; ok {
-			continue
-		}
-		seen[h] = struct{}{}
-		uniq = append(uniq, h)
-	}
+	uniq := dedupeNonEmpty(hashes)
 	if len(uniq) == 0 {
 		return out, nil
 	}
 
-	// SQLite 变量上限 999，按 500 分批。
-	const batch = 500
-	for start := 0; start < len(uniq); start += batch {
-		end := start + batch
-		if end > len(uniq) {
-			end = len(uniq)
+	err := r.db.queryIN(ctx, uniq, func(ph string) string {
+		return `SELECT file_hash FROM emojis WHERE file_hash IN (` + ph + `)`
+	}, func(rows *sql.Rows) error {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return err
 		}
-		chunk := uniq[start:end]
-
-		args := make([]any, len(chunk))
-		for i, h := range chunk {
-			args[i] = h
-		}
-		placeholders := strings.Repeat("?, ", len(chunk))
-		placeholders = placeholders[:len(placeholders)-2]
-
-		rows, err := r.db.sql.QueryContext(ctx,
-			`SELECT file_hash FROM emojis WHERE file_hash IN (`+placeholders+`)`, args...)
-		if err != nil {
-			return out, err
-		}
-		for rows.Next() {
-			var h string
-			if err := rows.Scan(&h); err != nil {
-				rows.Close()
-				return out, err
-			}
-			out[h] = true
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return out, err
-		}
-		rows.Close()
+		out[h] = true
+		return nil
+	})
+	if err != nil {
+		return out, err
 	}
 	return out, nil
 }
 
 // MarkUsed 把使用次数 +1。
+//
+// 秒与毫秒两列一起写：秒列给前端展示（fmtAgo 按秒算），
+// 毫秒列给「按最近使用排序 / 判断是否为最近用过」用。
 func (r *EmojiRepo) MarkUsed(ctx context.Context, id int64, now time.Time) error {
 	_, err := r.db.sql.ExecContext(ctx, `
-		UPDATE emojis SET usage_count = usage_count + 1, last_used_at = ? WHERE id = ?
-	`, now.Unix(), id)
+		UPDATE emojis SET usage_count = usage_count + 1, last_used_at = ?, last_used_ms = ?
+		WHERE id = ?
+	`, now.Unix(), now.UnixMilli(), id)
 	return err
 }
 
@@ -294,19 +283,23 @@ func (r *EmojiRepo) Delete(ctx context.Context, id int64) (string, error) {
 	return filePath, nil
 }
 
-// scanner 是 *sql.Row 与 *sql.Rows 的公共扫描接口。
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanEmoji(s rowScanner) (*Emoji, error) {
+func scanEmoji(s scanner) (*Emoji, error) {
 	var e Emoji
 	err := s.Scan(
 		&e.ID, &e.FileHash, &e.FilePath, &e.Description, &e.SourceSession,
 		&e.SourceUser, &e.UsageCount, &e.LastUsedAt, &e.CreatedAt,
+		&e.LastUsedMS, &e.CreatedMS,
 	)
 	if err != nil {
 		return nil, err
+	}
+	// 毫秒列缺失（0011 迁移之前写入的行、或手工导入的库）时退回秒×1000，
+	// 保证「毫秒列优先、秒列兜底」的读取口径处处一致。
+	if e.LastUsedMS <= 0 {
+		e.LastUsedMS = e.LastUsedAt * 1000
+	}
+	if e.CreatedMS <= 0 {
+		e.CreatedMS = e.CreatedAt * 1000
 	}
 	return &e, nil
 }

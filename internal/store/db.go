@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/tokenize"
@@ -25,6 +27,16 @@ var migrationFS embed.FS
 
 // DB 是数据库句柄。
 type DB struct {
+	// mu 保护 closed，并让「关库 → 替换文件」与并发查询之间有一个明确的顺序。
+	//
+	// 用锁而不是纯 atomic：CloseForImport 要「先确认没人正在用、再关」，
+	// 单纯一个 bool 挡不住「刚判断完没关、另一头就开始查」的窗口。
+	mu sync.RWMutex
+	// closed 表示连接池已因导入而关闭，此后任何查询都会失败。
+	//
+	// 这不是「进程退出」：导入后必须重启（或重新 Open）才能继续用库。
+	closed bool
+
 	sql *sql.DB
 	// path 是数据库文件路径，导入导出与备份要用到。
 	path string
@@ -65,8 +77,87 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	return d, nil
 }
 
-// Close 关闭数据库。
-func (d *DB) Close() error { return d.sql.Close() }
+// Close 关闭数据库。重复调用是安全的。
+func (d *DB) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	d.closed = true
+	return d.sql.Close()
+}
+
+// Closed 报告连接池是否已关闭（导入备份之后就是 true）。
+//
+// 调用方据此区分「库挂了」与「导入完成、等着重启」：
+// 后者是预期状态，不该被当成故障处理。
+func (d *DB) Closed() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.closed
+}
+
+// CloseForImport 为「覆盖主库文件」做准备：checkpoint WAL 并关闭连接池。
+//
+// 为什么必须单独一个方法，而不是让调用方自己 Close：
+//
+//	SQLite 在 WAL 模式下，已提交的数据可能还留在 -wal 文件里、没进主库。
+//	直接把上传的文件覆盖到主库、却让连接池继续指向旧文件，会有两种结果
+//	（docs/audit/07-store-config.md P0-2 在 Windows 上实测过）：
+//	  - 小库：覆盖「成功」，但连接池读到的还是旧库 → 导入静默丢失
+//	  - 大库/异构 schema：连接池拿着指向旧 inode 的句柄继续写，
+//	    新库的 -wal 与旧主库混在一起 → 重启后 database disk image is malformed
+//	所以顺序只能是：checkpoint（把 WAL 落进主库）→ 关连接池 → 才覆盖文件。
+//
+// 调用后连接池永久不可用（Closed() == true）。要重新用库，
+// 调用方必须重启进程或重新 Open 一份新的 *DB —— 这里不自动重开，
+// 因为自动重开会让「导入成功但迁移失败」隐式变成一个半可用状态。
+func (d *DB) CloseForImport(ctx context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+
+	// TRUNCATE 而不是 PASSIVE：要让 -wal 文件真正变空，
+	// 否则关连接后残留的旧 WAL 仍然会在下次打开时被回放。
+	if err := d.checkpointWALLocked(ctx); err != nil {
+		return err
+	}
+
+	d.closed = true
+	if err := d.sql.Close(); err != nil {
+		return fmt.Errorf("导入前关闭数据库连接失败: %w", err)
+	}
+	return nil
+}
+
+// checkpointWALLocked 把 WAL 内容合并回主库。调用方必须已持有 d.mu。
+func (d *DB) checkpointWALLocked(ctx context.Context) error {
+	rows, err := d.sql.QueryContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	if err != nil {
+		return fmt.Errorf("导入前 checkpoint 失败: %w", err)
+	}
+	defer rows.Close()
+
+	// wal_checkpoint 返回三列 (busy, log, checkpointed)。
+	// busy != 0 表示还有别的连接在读，checkpoint 没做完 —— 必须报错而不是继续：
+	// 接着覆盖主库就是「用没落盘的旧页混新库」。
+	if rows.Next() {
+		var busy, logFrames, doneFrames int
+		if err := rows.Scan(&busy, &logFrames, &doneFrames); err != nil {
+			return fmt.Errorf("读取 checkpoint 结果失败: %w", err)
+		}
+		if busy != 0 {
+			return fmt.Errorf("WAL checkpoint 未完成（busy=%d），仍有连接在使用数据库", busy)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("导入前 checkpoint 失败: %w", err)
+	}
+	return nil
+}
 
 // SQL 暴露底层句柄，供 repository 使用。
 func (d *DB) SQL() *sql.DB { return d.sql }
@@ -290,12 +381,27 @@ func (d *DB) BackupTo(ctx context.Context, path string) error {
 	return nil
 }
 
-// ReplaceFrom 用给定文件覆盖当前库，返回覆盖前的备份路径。
+// ReplaceFrom 用给定文件覆盖当前主库，返回覆盖前的备份路径。
 //
-// 只在文件层面替换，不重新打开连接：正在使用的连接池指向旧文件，
-// 所以调用方必须让用户重启。这一点在响应里写清楚，
-// 不能假装「导入后立即生效」——那会让人以为数据回来了，
-// 实际看到的还是旧库。
+// **调用契约（改签名之前先读这段）**
+//
+// 本方法内部会先调 CloseForImport：checkpoint WAL → 关连接池 → 再覆盖文件。
+// 也就是说 **它返回之后 s.store 上的这个 *DB 实例已经不可用了**
+// （Closed() == true，任何查询都会返回 "sql: database is closed"）。
+//
+// 调用方（目前只有 web.importBackup，internal/web/prompts.go:398）必须：
+//  1. 把「导入成功，需要重启」如实告诉用户，**不能**让用户以为当前库已经换了；
+//  2. 之后不要再对这个 *DB 发任何查询 —— 包括写日志时的顺手统计；
+//  3. 需要继续用库就只能重启进程，或重新 Open 一个新实例（本方法不自动重开，
+//     因为自动重开会让「导入成功但迁移失败」隐式变成半可用状态）。
+//
+// 为什么不在这一步自动重开并换掉指针：
+// 那需要 *DB 变成可替换的句柄容器，还要让所有已持有 *MessageRepo 之类的
+// 调用方跟着换 —— 而 repo 里持有的是 db 指针（读的是 db.sql），
+// 换 sql 字段会与正在跑的查询竞争。进程重启是最简单且不会错的路径。
+//
+// 失败语义：文件覆盖或 -wal/-shm 清理失败时，会用备份回滚主库，
+// 并返回「已回滚」的错误。但连接池已关，调用方同样必须重启。
 func (d *DB) ReplaceFrom(ctx context.Context, src string) (string, error) {
 	if d.path == "" {
 		return "", errors.New("数据库路径未知，无法导入")
@@ -303,21 +409,57 @@ func (d *DB) ReplaceFrom(ctx context.Context, src string) (string, error) {
 
 	// 先备份当前库。用 BackupTo 而不是 os.Rename：
 	// 后者会把旧库从原地移走，导入失败时连接池指向的文件已经不见了。
+	//
+	// 备份必须在关连接之前做 —— 关了就没法 VACUUM INTO 了。
 	backupPath := d.path + ".before-import-" + time.Now().Format("20060102-150405")
 	if err := d.BackupTo(ctx, backupPath); err != nil {
 		return "", fmt.Errorf("导入前备份失败（已中止）: %w", err)
 	}
 
-	// 复制上传的文件覆盖原库。
-	if err := copyFile(src, d.path); err != nil {
-		return backupPath, fmt.Errorf("覆盖数据库失败: %w", err)
+	// 关键一步：checkpoint + 关连接池。见 CloseForImport 的说明。
+	if err := d.CloseForImport(ctx); err != nil {
+		return backupPath, fmt.Errorf("导入前关闭数据库失败（已中止，当前库完好）: %w", err)
 	}
 
-	// WAL / SHM 是旧库的残留，不清掉会让新库读到旧的未提交数据。
+	// 从这里开始连接池已经关了，任何失败都只能靠备份回滚 + 让用户重启。
+
+	// -wal/-shm 是旧库的残留。必须先删再覆盖主库：
+	// 反过来的话，覆盖完主库、删 -wal 失败，新主库旁边就躺着一份旧 WAL，
+	// 下次打开时 SQLite 会把旧 WAL 回放到新库上 —— 那是 malformed 的典型成因。
+	//
+	// 错误**不能再吞**：以前是 `_ = os.Remove(...)`，
+	// 于是「删不掉」（Windows 上文件被占用是最常见的原因）表现为
+	// 「导入成功但重启后库打不开」。
 	for _, suffix := range []string{"-wal", "-shm"} {
-		_ = os.Remove(d.path + suffix)
+		if err := removeIfExists(d.path + suffix); err != nil {
+			// 主库还没动，直接返回即可，无需回滚。
+			return backupPath, fmt.Errorf("清理旧 WAL 文件失败（已中止，当前库完好）: %w", err)
+		}
 	}
+
+	// 复制上传的文件覆盖原库。
+	if err := copyFile(src, d.path); err != nil {
+		// 主库可能已被截断成半个文件，用备份回滚。
+		if rbErr := copyFile(backupPath, d.path); rbErr != nil {
+			return backupPath, fmt.Errorf(
+				"覆盖数据库失败且回滚也失败（数据库不可用，请手工用备份 %s 恢复）: 覆盖错误=%v，回滚错误=%w",
+				backupPath, err, rbErr)
+		}
+		return backupPath, fmt.Errorf("覆盖数据库失败，已用备份回滚: %w", err)
+	}
+
 	return backupPath, nil
+}
+
+// removeIfExists 删除文件，文件本来就不存在时视为成功。
+//
+// 与 `_ = os.Remove(path)` 的区别：那个写法把「文件被占用」和
+// 「文件不存在」当成同一件事，于是真正的失败永远看不见。
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // copyFile 复制文件内容。

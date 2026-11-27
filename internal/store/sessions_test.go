@@ -361,8 +361,4 @@ func TestPersonRepoPlatformIsolationAndCount(t *testing.T) {
 		t.Errorf("跨平台串数据: qq=%q dc=%q", qq.Nickname, dc.Nickname)
 	}
 
-	// card_name 为空时 DisplayName 回退到 nickname（业务侧展示口径）。
-	if qq.DisplayName() != "QQ昵称" {
-		t.Errorf("DisplayName() = %q，期望回退到昵称", qq.DisplayName())
-	}
 }

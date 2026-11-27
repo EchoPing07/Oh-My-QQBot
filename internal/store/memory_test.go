@@ -291,8 +291,14 @@ func TestSaveExpressionDedupes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("二次写入失败: %v", err)
 	}
-	if again {
-		t.Error("重复写入应返回 false")
+	// 二次写入现在返回 **true**（RowsAffected > 0），因为冲突分支改成了
+	// `count = count + 1`（参考 expression_learner.py:873-877 的累加语义）。
+	//
+	// 之前是 `DO NOTHING`，二次写入返回 false —— 那条断言把
+	// 「学第二次完全没痕迹」固化成了契约，而它正是加权抽样拿不到
+	// 「学得多」信号的根因。
+	if !again {
+		t.Error("重复写入应返回 true（命中冲突并累加 count）")
 	}
 
 	n, err := db.Memory().CountExpressions(ctx)
@@ -300,7 +306,22 @@ func TestSaveExpressionDedupes(t *testing.T) {
 		t.Fatalf("统计失败: %v", err)
 	}
 	if n != 1 {
-		t.Errorf("总数 = %d，期望 1", n)
+		t.Errorf("去重后总数 = %d，期望 1（同一 (session,situation,style) 只有一行）", n)
+	}
+
+	// count 必须是 2，而不是停在 1。
+	//
+	// 这是加权抽样的权重源：停在 1 会让「在群里反复出现的说法」
+	// 与「只出现过一次的说法」权重相同，抽样退化成均匀随机。
+	items, err := db.Memory().ListAllExpressions(ctx, 10)
+	if err != nil {
+		t.Fatalf("读取表达失败: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("表达条数 = %d，期望 1", len(items))
+	}
+	if items[0].Count != 2 {
+		t.Errorf("count = %d，期望 2（学到两次）", items[0].Count)
 	}
 }
 
@@ -444,8 +465,8 @@ func TestSearchSummariesNaturalLanguageQuery(t *testing.T) {
 	}
 
 	for _, q := range []string{
-		"还记得上次吃的火锅吗",   // 命中「上次」「火锅」
-		"我们周末约好去吃什么",   // 命中「周末」「约好」
+		"还记得上次吃的火锅吗", // 命中「上次」「火锅」
+		"我们周末约好去吃什么", // 命中「周末」「约好」
 	} {
 		hits, err := db.Memory().SearchSummaries(ctx, "", q, 5)
 		if err != nil {
@@ -511,4 +532,145 @@ func summarizeHits(hits []*MemorySummary) string {
 		out += h.Summary
 	}
 	return out
+}
+
+// TestJargonCandidatesFilterAndScope 是注入侧候选筛选的回归。
+//
+// 对应参考 jargon_context_matcher.py:191-216 的 WHERE 条件：
+//     is_jargon = TRUE AND meaning <> '' AND 会话 scope 匹配
+//
+// 这条测试防的是三个具体缺陷：
+//  1. 「误把普通词当黑话」（is_jargon=false）混进候选 —— 会永久污染
+//     每一轮 Planner 的上下文，而且看不出是黑话判错了；
+//  2. 跨群泄漏：A 群学到的黑话出现在 B 群的提示词里；
+//  3. 无含义的黑话占掉注入块的条数上限。
+func TestJargonCandidatesFilterAndScope(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	now := time.Now().Unix()
+
+	jargons := []*Jargon{
+		{Content: "yyds", Meaning: "永远的神", SessionID: "sess-A", Count: 10, CreatedAt: now, UpdatedAt: now},
+		{Content: "xswl", Meaning: "笑死我了", SessionID: "sess-B", Count: 10, CreatedAt: now, UpdatedAt: now},
+		{Content: "绝绝子", Meaning: "太棒了", SessionID: "", Count: 10, CreatedAt: now, UpdatedAt: now},
+		{Content: "无语子", Meaning: "", SessionID: "sess-A", Count: 10, CreatedAt: now, UpdatedAt: now},
+		{Content: "普通词", Meaning: "就是普通的词", SessionID: "sess-A", Count: 10, CreatedAt: now, UpdatedAt: now},
+	}
+	for _, j := range jargons {
+		if err := db.Memory().SaveJargon(ctx, j); err != nil {
+			t.Fatalf("写入黑话 %q 失败: %v", j.Content, err)
+		}
+	}
+	// 把 yyds / 绝绝子 / xswl 标记为真黑话；「普通词」保持 is_jargon=false。
+	for _, content := range []string{"yyds", "xswl", "绝绝子"} {
+		j, err := db.Memory().GetJargon(ctx, content)
+		if err != nil || j == nil {
+			t.Fatalf("读回 %q 失败: %v", content, err)
+		}
+		if err := db.Memory().UpdateJargonMeaning(ctx, j.ID,
+			JargonVerdict{Meaning: j.Meaning, IsJargon: true}, j.Count, now); err != nil {
+			t.Fatalf("标记 %q 失败: %v", content, err)
+		}
+	}
+
+	got, err := db.Memory().ListJargonCandidates(ctx, "sess-A", 10)
+	if err != nil {
+		t.Fatalf("读取候选失败: %v", err)
+	}
+
+	names := map[string]bool{}
+	for _, j := range got {
+		names[j.Content] = true
+	}
+	if !names["yyds"] {
+		t.Error("本会话的黑话 yyds 应出现在候选里")
+	}
+	if !names["绝绝子"] {
+		t.Error("全局黑话 绝绝子 应出现在所有会话的候选里")
+	}
+	if names["xswl"] {
+		t.Error("xswl 是别的群学的，不该跨群泄漏到 sess-A")
+	}
+	if names["无语子"] {
+		t.Error("无含义的黑话不该进候选（占条数上限却帮不上 Planner）")
+	}
+	if names["普通词"] {
+		t.Error("is_jargon=false 的词不该进候选（这是「误把普通词当黑话」的防线）")
+	}
+}
+
+// TestJargonCandidatesOrderByCount 守候选顺序对齐参考的 count desc。
+//
+// 顺序决定「注入块被条数上限截断时先保留谁」—— 学得多的词更可能
+// 在群里真的通用，应该优先保留。
+func TestJargonCandidatesOrderByCount(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	now := time.Now().Unix()
+
+	for content, count := range map[string]int{"低": 4, "高": 100, "中": 25} {
+		j := &Jargon{Content: content, Meaning: "义-" + content, SessionID: "s", Count: count, CreatedAt: now, UpdatedAt: now}
+		if err := db.Memory().SaveJargon(ctx, j); err != nil {
+			t.Fatalf("写入失败: %v", err)
+		}
+		got, err := db.Memory().GetJargon(ctx, content)
+		if err != nil || got == nil {
+			t.Fatalf("读回失败: %v", err)
+		}
+		if err := db.Memory().UpdateJargonMeaning(ctx, got.ID,
+			JargonVerdict{Meaning: got.Meaning, IsJargon: true}, got.Count, now); err != nil {
+			t.Fatalf("标记失败: %v", err)
+		}
+	}
+
+	list, err := db.Memory().ListJargonCandidates(ctx, "s", 10)
+	if err != nil {
+		t.Fatalf("读取候选失败: %v", err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("候选数 = %d，期望 3", len(list))
+	}
+	if list[0].Content != "高" || list[1].Content != "中" || list[2].Content != "低" {
+		t.Errorf("顺序 = %v，期望按 count 降序（高/中/低）",
+			[]string{list[0].Content, list[1].Content, list[2].Content})
+	}
+}
+
+// TestListExpressionsOrdersByCount 守表达候选池按 count（学过多少次）降序。
+//
+// 之前是 `ORDER BY used_count ASC`（最少用的优先），与参考的
+// 「学得多优先」方向相反；而且池子本身取错了方向时，
+// learning 侧的加权抽样纠正不回来。
+func TestListExpressionsOrdersByCount(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	now := time.Now().Unix()
+
+	// 「常用」学 5 次、「罕见」学 1 次。
+	for i := 0; i < 3; i++ {
+		if _, err := db.Memory().SaveExpression(ctx, &Expression{
+			SessionID: "s", Situation: "常用", Style: "说法", CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("写入失败: %v", err)
+		}
+	}
+	if _, err := db.Memory().SaveExpression(ctx, &Expression{
+		SessionID: "s", Situation: "罕见", Style: "另一种说法", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("写入失败: %v", err)
+	}
+
+	list, err := db.Memory().ListExpressions(ctx, "s", 10)
+	if err != nil {
+		t.Fatalf("读取失败: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("表达数 = %d，期望 2", len(list))
+	}
+	if list[0].Situation != "常用" {
+		t.Errorf("首条 = %q，期望「常用」（count=3 应排在最前）", list[0].Situation)
+	}
+	if list[0].Count != 3 {
+		t.Errorf("count = %d，期望 3", list[0].Count)
+	}
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"strings"
+	"fmt"
 	"time"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
@@ -35,22 +35,67 @@ const messageColumns = `
 // 聊天记录一多就是几十 MB 的无谓 IO。
 // 二进制本身只在本轮处理里需要（多模态、attach_pic），
 // 过一阵再想看图本来也该重新下载。
+//
+// **冲突语义：后补字段非空覆盖空，原始字段永不改写。**
+//
+// 主键是平台 message_id，所以「同一条消息第二次 Save」是常态：
+// router/hub.go 的 fillQuotedSender 在落库**之后**才反查出被引发送者，
+// 然后把它塞进 Additional 再 Save 一次。旧实现是 `DO NOTHING`，
+// 于是这次回写被静默吞掉 —— 重启后恢复的上下文里「回复了谁」永远是空的，
+// 而且没有任何日志。
+//
+// 参考实现（MaiBot 1.4.8）根本没有这个问题：它是**一次性完整写入**
+// （utils_message.py:210-224「此方法没有 update 机制」，引用发送者随
+// additional_config 一起落库，common/message_repository.py:52-62），
+// 不存在「先写一半、再回写」的两阶段。我们的两阶段是平台限制造成的
+// （被引发送者只能本地反查），所以必须在 store 层把第二阶段补上。
+//
+// 只让**后补字段**参与覆盖：additional / ref_msg_idx / user_card_name /
+// group_name / account_id。正文、时间、发送者这些原始字段一概不在
+// DO UPDATE 的 SET 里 —— 重投递时事件里可能缺字段（QQ 的 group_card
+// 恒为空、重连后的补偿事件可能不带正文），一旦允许覆盖就会把好数据
+// 换成空数据或者换成不同的内容，而这个损失是不可见的。
 func (r *MessageRepo) Save(ctx context.Context, m *domain.Message) error {
 	segments, err := json.Marshal(stripSegmentBinary(m.Segments))
 	if err != nil {
 		return err
 	}
-	additional, err := json.Marshal(nonEmptyMap(m.Additional))
+	// 空值键不落库：冲突时要用 json_patch 合并 additional，
+	// 如果空值也一起进去，第二次 Save 就会用 "" 覆盖掉库里已有的值，
+	// 正好违反「非空覆盖空」。空值本身不带信息（空 = 没有）。
+	additional, err := json.Marshal(nonEmptyValues(m.Additional))
 	if err != nil {
 		return err
 	}
-	_, err = r.db.sql.ExecContext(ctx, `
+	res, err := r.db.sql.ExecContext(ctx, `
 		INSERT INTO messages (
 			id, session_id, message_id, platform, user_id, user_name, user_card_name,
 			group_id, group_name, is_group, is_at, is_mentioned, is_command, is_self,
 			account_id, additional, ref_msg_idx, segments, plain_text, created_at, created_at_ms
 		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO NOTHING
+		ON CONFLICT(id) DO UPDATE SET
+			-- 后补字段：非空才覆盖。
+			user_card_name = CASE WHEN excluded.user_card_name <> '' THEN excluded.user_card_name ELSE messages.user_card_name END,
+			group_name     = CASE WHEN excluded.group_name     <> '' THEN excluded.group_name     ELSE messages.group_name     END,
+			account_id     = CASE WHEN excluded.account_id     <> '' THEN excluded.account_id     ELSE messages.account_id     END,
+			ref_msg_idx    = CASE WHEN excluded.ref_msg_idx    <> '' THEN excluded.ref_msg_idx    ELSE messages.ref_msg_idx    END,
+			-- additional 按 JSON 合并而不是整串替换：
+			-- 第二次 Save 可能只带新补的那个键（例如只有 quoted_sender），
+			-- 整串替换会把第一次写进去的 msg_idx 一起抹掉。
+			-- json_patch(旧, 新) 里「新」优先，且上面的 nonEmptyValues
+			-- 已经剔掉了空值键，所以语义正好是「非空覆盖空」。
+			--
+			-- 三个前置判空都是必需的：
+			--   excluded 为空 / '{}'      → 没有要补的键，保持原样
+			--   旧值不是合法 JSON 对象    → json_patch 会报错或产出怪东西
+			--                                （历史脏数据、"null" 都走这支）
+			additional = CASE
+				WHEN excluded.additional = '' OR excluded.additional = '{}' THEN messages.additional
+				WHEN messages.additional = '' OR messages.additional = 'null' THEN excluded.additional
+				WHEN json_valid(messages.additional) = 0 OR json_type(messages.additional) <> 'object'
+					THEN excluded.additional
+				ELSE json_patch(messages.additional, excluded.additional)
+			END
 	`,
 		m.ID, m.SessionID, m.MessageID, m.Platform, m.UserID, m.UserName, m.UserCardName,
 		m.GroupID, m.GroupName, boolInt(m.IsGroup), boolInt(m.IsAt),
@@ -59,7 +104,22 @@ func (r *MessageRepo) Save(ctx context.Context, m *domain.Message) error {
 		string(segments), m.PlainText,
 		m.ReceivedAt.Unix(), receivedAtMS(m.ReceivedAt),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// 检查受影响行数：INSERT 与 DO UPDATE 成功都必然是 1 行。
+	// 0 行说明这条语句根本没命中任何路径（例如表被换成了视图、
+	// 或 trigger 把它拦下了），而这正是「消息静默丢失」的样子 ——
+	// 旧实现完全不看这个返回值。
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("写入消息后读取受影响行数失败: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("消息 %q 写入异常：受影响 %d 行（期望 1）", m.ID, n)
+	}
+	return nil
 }
 
 // receivedAtMS 把接收时刻转成毫秒，零值退化为「现在」。
@@ -73,15 +133,23 @@ func receivedAtMS(t time.Time) int64 {
 	return t.UnixMilli()
 }
 
-// nonEmptyMap 让 nil map 与空 map 都序列化成 {}。
+// nonEmptyValues 让 nil map 序列化成 {}，并剔除值为空串的键。
 //
 // nil map 会被 json.Marshal 成 "null"，读回来 unmarshal 到 map 是 nil ——
 // 语义上没区别，但库里存 "null" 看起来像脏数据。
-func nonEmptyMap(m map[string]string) map[string]string {
-	if len(m) == 0 {
-		return map[string]string{}
+//
+// 剔空值的理由是 Save 的冲突分支用 json_patch 合并 additional：
+// 空串键进了 patch 就会把库里已有的非空值覆盖成空，
+// 正好违反「非空覆盖空」（见 Save 的说明）。
+func nonEmptyValues(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if v == "" {
+			continue
+		}
+		out[k] = v
 	}
-	return m
+	return out
 }
 
 // Recent 返回某会话最近 limit 条消息，按时间正序。
@@ -225,45 +293,19 @@ func (r *MessageRepo) ByMessageIDs(ctx context.Context, messageIDs []string) (ma
 		return out, nil
 	}
 
-	// SQLite 默认的变量上限是 999，这里按 500 分批就够安全了。
-	const batch = 500
-	for start := 0; start < len(uniq); start += batch {
-		end := start + batch
-		if end > len(uniq) {
-			end = len(uniq)
-		}
-		chunk := uniq[start:end]
-
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		placeholders := strings.Repeat("?, ", len(chunk))
-		placeholders = placeholders[:len(placeholders)-2]
-
-		rows, err := r.db.sql.QueryContext(ctx, `
-			SELECT `+messageColumns+`
-			FROM messages WHERE message_id IN (`+placeholders+`)
-			ORDER BY created_at_ms ASC
-		`, args...)
+	err := r.db.queryIN(ctx, uniq, func(ph string) string {
+		return `SELECT ` + messageColumns + `
+			FROM messages WHERE message_id IN (` + ph + `)
+			ORDER BY created_at_ms ASC`
+	}, func(rows *sql.Rows) error {
+		m, err := scanMessage(rows)
 		if err != nil {
-			return out, err
+			return err
 		}
-		for rows.Next() {
-			m, err := scanMessage(rows)
-			if err != nil {
-				rows.Close()
-				return out, err
-			}
-			out[m.MessageID] = m
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return out, err
-		}
-		rows.Close()
-	}
-	return out, nil
+		out[m.MessageID] = m
+		return nil
+	})
+	return out, err
 }
 
 // ByRefMsgIdx 按引用索引（QQ 的 REFIDX_…）反查被引消息。
@@ -287,49 +329,23 @@ func (r *MessageRepo) ByRefMsgIdx(ctx context.Context, refIdx []string) (map[str
 		return out, nil
 	}
 
-	// SQLite 变量上限 999，按 500 分批。
-	const batch = 500
-	for start := 0; start < len(uniq); start += batch {
-		end := start + batch
-		if end > len(uniq) {
-			end = len(uniq)
-		}
-		chunk := uniq[start:end]
-
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		placeholders := strings.Repeat("?,", len(chunk))
-		placeholders = placeholders[:len(placeholders)-1]
-
-		rows, err := r.db.sql.QueryContext(ctx, `
-			SELECT `+messageColumns+`
-			FROM messages WHERE ref_msg_idx IN (`+placeholders+`)
-			ORDER BY created_at_ms ASC
-		`, args...)
+	err := r.db.queryIN(ctx, uniq, func(ph string) string {
+		return `SELECT ` + messageColumns + `
+			FROM messages WHERE ref_msg_idx IN (` + ph + `)
+			ORDER BY created_at_ms ASC`
+	}, func(rows *sql.Rows) error {
+		m, err := scanMessage(rows)
 		if err != nil {
-			return out, err
+			return err
 		}
-		for rows.Next() {
-			m, err := scanMessage(rows)
-			if err != nil {
-				rows.Close()
-				return out, err
-			}
-			// 同一索引理论上只对应一条消息（实测每条被引消息只有一个取值）。
-			// 若真撞了，保留先落库的那条 —— 结果集已按时间正序。
-			if _, ok := out[m.RefMsgIdx]; !ok {
-				out[m.RefMsgIdx] = m
-			}
+		// 同一索引理论上只对应一条消息（实测每条被引消息只有一个取值）。
+		// 若真撞了，保留先落库的那条 —— 结果集已按时间正序。
+		if _, ok := out[m.RefMsgIdx]; !ok {
+			out[m.RefMsgIdx] = m
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return out, err
-		}
-		rows.Close()
-	}
-	return out, nil
+		return nil
+	})
+	return out, err
 }
 
 // dedupeNonEmpty 去重并丢弃空串，保持原顺序。
@@ -359,7 +375,7 @@ func (r *MessageRepo) Count(ctx context.Context) (int64, error) {
 // CountSince 返回某时刻之后的消息数。
 func (r *MessageRepo) CountSince(ctx context.Context, since time.Time) (int64, error) {
 	var n int64
-	err := r.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE created_at >= ?`, since.Unix()).Scan(&n)
+	err := r.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE created_at_ms >= ?`, since.UnixMilli()).Scan(&n)
 	return n, err
 }
 
@@ -416,17 +432,105 @@ func (r *MessageRepo) Daily(ctx context.Context, days int) ([]DailyCount, error)
 	return out, rows.Err()
 }
 
+// RefreshMessageCount 按 messages 的实际行数重算一个会话的 message_count。
+//
+// 为什么需要它：sessions.message_count 本来是**投递计数**（每收到一条
+// 入站消息就 +1，router/hub.go 传 MessageCount: 1），却被 WebUI 当成
+// 「这个会话有多少条消息」直接展示（列表徽标、详情、删除确认弹窗里的 N）。
+// 一旦删除路径不动它，数字就只增不减，长期漂移。
+//
+// 参考实现根本不存在这个问题：ChatSession（database_model.py:535-559）
+// **没有 message_count 列**，条数一律查出来（message_service.py:168
+// count_new_messages）。我们有这个冗余列，就必须在每个改消息条数的
+// 路径上把它修回来 —— 与其在三条删除路径上各自实现减法，
+// 不如统一「删完就重算」，因为重算不会累加误差。
+//
+// sessionID 为空时跳过（退出码 0）：空串不是合法会话 ID，
+// 把它当「全部会话」会让一个参数笔误重算全库。
+func (r *SessionRepo) RefreshMessageCount(ctx context.Context, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	_, err := r.db.sql.ExecContext(ctx, `
+		UPDATE sessions
+		SET message_count = (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id)
+		WHERE id = ?
+	`, sessionID)
+	return err
+}
+
+// RefreshAllMessageCounts 重算所有会话的 message_count。
+//
+// 供 DeleteAll（清空全库）与批量删除使用：一次 UPDATE 比「先查出
+// 受影响的会话列表再逐个刷」少一轮往返，也不会漏掉没被查到的会话。
+func (r *SessionRepo) RefreshAllMessageCounts(ctx context.Context) error {
+	_, err := r.db.sql.ExecContext(ctx, `
+		UPDATE sessions
+		SET message_count = (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id)
+	`)
+	return err
+}
+
 // DeleteBefore 删除某时刻之前的消息，返回删除条数。
 //
 // 只供保留期清理使用。不删 sessions / persons：
 // 会话与人的元信息很轻，而且删了之后「这个群来过」的历史就没了。
+// 但删完必须重算 message_count —— 否则清理跑一次，
+// WebUI 上的条数就和实际差了一截，而且只增不减。
 func (r *MessageRepo) DeleteBefore(ctx context.Context, before time.Time) (int64, error) {
-	res, err := r.db.sql.ExecContext(ctx,
-		`DELETE FROM messages WHERE created_at_ms < ?`, before.UnixMilli())
-	if err != nil {
-		return 0, err
+	var n int64
+	err := r.db.tx(ctx, func(tx *sql.Tx) error {
+		// 先记下受影响的会话：只重算这些，避免每次清理都全表重算。
+		rows, err := tx.QueryContext(ctx,
+			`SELECT DISTINCT session_id FROM messages WHERE created_at_ms < ?`, before.UnixMilli())
+		if err != nil {
+			return err
+		}
+		var affected []string
+		for rows.Next() {
+			var sid string
+			if err := rows.Scan(&sid); err != nil {
+				rows.Close()
+				return err
+			}
+			affected = append(affected, sid)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		res, err := tx.ExecContext(ctx,
+			`DELETE FROM messages WHERE created_at_ms < ?`, before.UnixMilli())
+		if err != nil {
+			return err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+
+		for _, sid := range affected {
+			if err := refreshMessageCountTx(ctx, tx, sid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return n, err
+}
+
+// refreshMessageCountTx 是 RefreshMessageCount 的事务内版本。
+func refreshMessageCountTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	if sessionID == "" {
+		return nil
 	}
-	return res.RowsAffected()
+	_, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET message_count = (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id)
+		WHERE id = ?
+	`, sessionID)
+	return err
 }
 
 // scanner 抽出行扫描接口，兼容 *sql.Row 与 *sql.Rows。
@@ -512,22 +616,46 @@ func stripSegmentBinary(segments []domain.Segment) []domain.Segment {
 }
 
 // DeleteBySession 删除一个会话的全部消息。
+//
+// 删完把该会话的 message_count 重算回 0（见 RefreshMessageCount 的说明）：
+// 会话本身还在，WebUI 上「清空消息」之后条数必须跟着变成 0。
 func (r *MessageRepo) DeleteBySession(ctx context.Context, sessionID string) (int64, error) {
-	res, err := r.db.sql.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ?`, sessionID)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	var n int64
+	err := r.db.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ?`, sessionID)
+		if err != nil {
+			return err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		return refreshMessageCountTx(ctx, tx, sessionID)
+	})
+	return n, err
 }
 
 // DeleteAll 清空全部消息。
 //
 // 单独一个方法而不是给 DeleteBySession 传空串：
 // 「传空串等于删全部」这种约定一旦有人漏判就会清库。
+//
+// 清空后所有会话的 message_count 都归零（重算 = 0）。
 func (r *MessageRepo) DeleteAll(ctx context.Context) (int64, error) {
-	res, err := r.db.sql.ExecContext(ctx, `DELETE FROM messages`)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	var n int64
+	err := r.db.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM messages`)
+		if err != nil {
+			return err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		// 全库清空：所有会话一起重算（结果都是 0）。
+		_, err = tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET message_count = (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id)
+		`)
+		return err
+	})
+	return n, err
 }
