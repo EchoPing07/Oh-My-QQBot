@@ -19,49 +19,29 @@ import (
 
 // 提示词名字。与 embedded/zh-CN/<name>.prompt 一一对应。
 const (
-	promptNameLearnStyle = "learn_style"
-	promptNameLearnJargon = "learn_jargon"
+	promptNameLearnStyle        = "learn_style"
+	promptNameLearnJargon       = "learn_jargon"
 	promptNameJargonWithContext = "jargon_inference_with_context"
 	promptNameJargonContentOnly = "jargon_inference_content_only"
 )
 
-// promptManager 是包级提示词来源。
+// promptScene 是包级提示词来源。
 //
 // 用包级变量而不是给 Learner 加字段：包里只有一个 Learner 实例，
 // 而测试有十几个在构造它，逐个加参数只为了传同一个指针。
 // 未注入（nil）时退回内嵌默认模板，不会 panic 也不会拿到空串。
-var promptManager *prompt.Manager
-
-// SetPromptManager 注入提示词管理器。
-//
-// 它只是个指针，读的时候现取，所以进程启动后随时调用都安全；
-// 但要在第一次学习之前调用，否则那一轮用的是内嵌默认文案。
-func SetPromptManager(m *prompt.Manager) { promptManager = m }
-
-// promptTemplate 取模板内容。
-//
-// 三级兜底，绝不给调用方空串：
-//  1. 注入的 Manager（用户改过的版本）
-//  2. 内嵌默认模板
-//  3. 一句能看出问题的说明
 //
 // 空 system prompt 不会报错，只会让模型输出完全不可预期的内容 ——
 // 而学习任务是后台跑的，失败只有一条 warn，几乎无法排查。
-func promptTemplate(name string) string {
-	if promptManager != nil {
-		if tmpl, ok := promptManager.Get(name); ok && tmpl != "" {
-			return tmpl
-		}
-	}
-	if tmpl, ok := prompt.EmbeddedDefault(name); ok && tmpl != "" {
-		return tmpl
-	}
-	return "（提示词 " + name + " 缺失，请检查 prompts 目录）"
-}
+var promptScene prompt.Scene
 
-// renderPrompt 渲染一个模板。
+// SetPromptManager 注入提示词管理器。要在第一次学习之前调用。
+func SetPromptManager(m *prompt.Manager) { promptScene.SetManager(m) }
+
+func promptTemplate(name string) string { return promptScene.Template(name) }
+
 func renderPrompt(name string, values map[string]string) string {
-	return prompt.Render(promptTemplate(name), values)
+	return promptScene.Render(name, values)
 }
 
 // chatStrKey 是两份提取类提示词里唯一的占位符名（模板里写作 {chat_str}）。

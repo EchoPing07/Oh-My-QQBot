@@ -33,7 +33,7 @@ func TestParseExpressions(t *testing.T) {
 	}{
 		{
 			name:  "正常 JSON",
-			input: `[{"situation":"表示惊叹","style":"使用 我嘞个xxxx","source_id":"3"}]`,
+			input: `[{"situation":"表示惊叹","style":"使用 我嘞个去","source_id":"3"}]`,
 			want:  1,
 		},
 		{
@@ -204,7 +204,7 @@ func TestRunOnceSkipsWhenDisabled(t *testing.T) {
 // TestRunOncePersistsExpressions 是最关键的一条：
 // 假服务返回固定 JSON，验证表达真的写进了 expressions 表。
 func TestRunOncePersistsExpressions(t *testing.T) {
-	const expressionJSON = `[{"situation":"对某件事表示十分惊叹","style":"使用 我嘞个xxxx","source_id":"1"}]`
+	const expressionJSON = `[{"situation":"对某件事表示十分惊叹","style":"使用 我嘞个去","source_id":"1"}]`
 
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -274,9 +274,11 @@ func TestRunOncePersistsExpressions(t *testing.T) {
 	if saved[0].Situation != "对某件事表示十分惊叹" {
 		t.Errorf("situation = %q", saved[0].Situation)
 	}
-	// 「使用」前缀必须清掉，否则回填给 Replyer 会读成「使用 使用 我嘞个xxxx」。
-	if saved[0].Style != "我嘞个xxxx" {
-		t.Errorf("style = %q，期望 %q", saved[0].Style, "我嘞个xxxx")
+	// 「使用」前缀必须清掉，否则回填给 Replyer 会读成「使用 使用 我嘞个去」。
+	// 注意：这里刻意用「我嘞个去」而不是提示词示例里的「我嘞个xxxx」——
+	// 后者现在被 style_filter.go 的黑名单挡在入库之前（见 style_filter_test.go）。
+	if saved[0].Style != "我嘞个去" {
+		t.Errorf("style = %q，期望 %q", saved[0].Style, "我嘞个去")
 	}
 	if saved[0].SessionID != sessionID {
 		t.Errorf("session_id = %q，期望 %q", saved[0].SessionID, sessionID)
@@ -298,7 +300,7 @@ func TestRunOncePersistsExpressions(t *testing.T) {
 // TestRunOnceSkipsBotAndNonTextMessages 防的是把机器人自己的话学进去
 // （learn_style.prompt 第 2 条明确禁止），以及把图片占位符当成语言风格。
 func TestRunOnceSkipsBotAndNonTextMessages(t *testing.T) {
-	const expressionJSON = `[{"situation":"表示赞同","style":"对对对","source_id":"1"}]`
+	const expressionJSON = `[{"situation":"表示赞同","style":"那可不","source_id":"1"}]`
 
 	var lastPrompt atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -345,7 +347,7 @@ func TestRunOnceSkipsBotAndNonTextMessages(t *testing.T) {
 		{
 			// 纯图片消息，没有文字。
 			ID: "m3", SessionID: sessionID, UserID: "u2", UserName: "小红",
-			Segments:   []domain.Segment{domain.Image("https://example.com/a.png")},
+			Segments:   []domain.Segment{domain.Segment{Type: domain.SegmentImage, URL: "https://example.com/a.png"}},
 			ReceivedAt: now.Add(2 * time.Second),
 		},
 		{
@@ -397,7 +399,7 @@ func TestRunOnceSkipsBotAndNonTextMessages(t *testing.T) {
 // TestRunOnceDoesNotRelearnSameBatch 防的是最贵的 bug：
 // 每轮都把同一批消息再学一遍，模型调用量变成「间隔次数」而不是「新消息数」。
 func TestRunOnceDoesNotRelearnSameBatch(t *testing.T) {
-	const expressionJSON = `[{"situation":"表示赞同","style":"对对对","source_id":"1"}]`
+	const expressionJSON = `[{"situation":"表示赞同","style":"那可不","source_id":"1"}]`
 
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

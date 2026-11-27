@@ -4,6 +4,7 @@ package learning
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -162,7 +163,7 @@ func (l *Learner) learnSession(ctx context.Context, sessionID string) (expressio
 		return 0, 0, nil
 	}
 
-	chatStr, sourceByID, ok := buildChatString(fresh)
+	chatStr, sourceByID, sourceUserID, ok := buildChatString(fresh)
 	if !ok {
 		// 防御分支：isLearnable 已经保证每条都有文字，正常情况下走不到。
 		// 留着是防以后改 textOnly 时忘了这里，顺便把游标推过这批消息。
@@ -188,7 +189,7 @@ func (l *Learner) learnSession(ctx context.Context, sessionID string) (expressio
 
 	var errs []error
 	if l.cfg.Get().Learning.ExpressionEnabled {
-		n, err := l.learnExpressions(ctx, sessionID, chatStr, sourceByID)
+		n, err := l.learnExpressions(ctx, sessionID, chatStr, sourceByID, sourceUserID)
 		if err != nil {
 			// 表达失败不阻断黑话：两个提示词独立、互不依赖。
 			errs = append(errs, err)
@@ -197,7 +198,7 @@ func (l *Learner) learnSession(ctx context.Context, sessionID string) (expressio
 	}
 
 	if l.cfg.Get().Learning.JargonEnabled {
-		n, err := l.learnJargons(ctx, sessionID, chatStr)
+		n, err := l.learnJargons(ctx, sessionID, chatStr, sourceByID)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("学习黑话失败: %w", err))
 		}
@@ -206,7 +207,7 @@ func (l *Learner) learnSession(ctx context.Context, sessionID string) (expressio
 		// 顺带把够格的黑话推进一步：推断含义。
 		// 放在学完之后而不是单独一轮，是因为推断的触发条件就是「又见到一次」，
 		// 刚累加完次数正是判断的最佳时机。
-		if merr := l.inferPendingMeanings(ctx, chatStr); merr != nil {
+		if merr := l.inferPendingMeanings(ctx, sessionID, chatStr); merr != nil {
 			errs = append(errs, fmt.Errorf("推断黑话含义失败: %w", merr))
 		}
 	}
@@ -218,7 +219,7 @@ func (l *Learner) learnSession(ctx context.Context, sessionID string) (expressio
 }
 
 // learnExpressions 调模型提取表达并写入。
-func (l *Learner) learnExpressions(ctx context.Context, sessionID, chatStr string, sourceByID map[string]string) (int, error) {
+func (l *Learner) learnExpressions(ctx context.Context, sessionID, chatStr string, sourceByID, sourceUserID map[string]string) (int, error) {
 	promptText := renderPrompt(promptNameLearnStyle, map[string]string{chatStrKey: chatStr})
 	resp, err := l.llm.Generate(ctx, config.TaskLearner, &llm.Request{
 		Messages: []llm.Message{{Role: llm.RoleSystem, Content: promptText}},
@@ -246,7 +247,7 @@ func (l *Learner) learnExpressions(ctx context.Context, sessionID, chatStr strin
 		return 0, nil
 	}
 
-	filtered := l.filterExpressions(items, sourceByID)
+	filtered := l.filterExpressions(items, sourceByID, sourceUserID)
 	if len(filtered) == 0 {
 		l.log.Debug("没有表达方式通过过滤", "session", sessionID, "candidates", len(items))
 		return 0, nil
@@ -279,10 +280,14 @@ func (l *Learner) learnExpressions(ctx context.Context, sessionID, chatStr strin
 //   - source_id 必须是数字且落在本批范围内（否则无法溯源到真人发言）；
 //   - 不学 style 与机器人名字一致的内容；
 //   - situation/style 里出现 SELF、[表情包、[图片 一律丢掉。
+//   - style 是提示词示例泄漏（我嘞个xxxx / 对对对 / 这么强！）一律丢掉
+//     —— 对齐参考 expression_style_utils.py:4-10 与
+//     maisaka_expression_selector.py:98-103。这一道是**入库前**的，
+//     注入前那一道在 learning.FilterPromptExampleStyles（由 agent 侧调用）。
 //
 // 参考实现还检查了来源消息本身是不是机器人发言、是否为空 —— 我们已经在
 // isLearnable / textOnly 阶段把这类消息挤出素材了，所以不重复。
-func (l *Learner) filterExpressions(items []ExpressionItem, sourceByID map[string]string) []ExpressionItem {
+func (l *Learner) filterExpressions(items []ExpressionItem, sourceByID, sourceUserID map[string]string) []ExpressionItem {
 	banned := make(map[string]struct{}, 1+len(l.cfg.Get().Bot.AliasNames))
 	addBanned := func(name string) {
 		if name = strings.TrimSpace(name); name != "" {
@@ -294,6 +299,19 @@ func (l *Learner) filterExpressions(items []ExpressionItem, sourceByID map[strin
 		addBanned(alias)
 	}
 
+	// 黑名单用户：按来源消息的真实用户过滤。
+	//
+	// 对应参考实现 expression_learner.py:709-716：按 source_id 找到
+	// 那条原始消息，用它**真实**的 platform + user_id 匹配黑名单。
+	//
+	// 为什么必须逐条过滤而不是整批丢：
+	// 一批 100 条里某人说了 3 条，整批丢掉会让这个会话
+	// 一百条里学到的东西全废 —— 而用户的本意只是「别学我」。
+	//
+	// 为什么不能按显示名匹配：显示名可以重名、可以改，
+	// 两个人同叫「小明」时会误伤另一个。
+	blacklisted := l.blacklistedUsers()
+
 	out := make([]ExpressionItem, 0, len(items))
 	for _, it := range items {
 		if _, ok := sourceByID[it.SourceID]; !ok {
@@ -303,6 +321,18 @@ func (l *Learner) filterExpressions(items []ExpressionItem, sourceByID map[strin
 		if _, dup := banned[strings.ToLower(it.Style)]; dup {
 			l.log.Debug("丢弃与机器人名字一致的表达", "style", it.Style)
 			continue
+		}
+		// 提示词示例泄漏：模型照抄 learn_style.prompt 的 JSON 示例就会命中。
+		// 只按 style 判，与参考一致（situation 里出现黑名单词不算泄漏）。
+		if IsPromptExampleStyle(it.Style) {
+			l.log.Debug("丢弃提示词示例泄漏的表达", "style", it.Style)
+			continue
+		}
+		if uid := sourceUserID[it.SourceID]; uid != "" {
+			if _, hit := blacklisted[uid]; hit {
+				l.log.Debug("丢弃黑名单用户的表达", "user_id", uid, "style", it.Style)
+				continue
+			}
 		}
 		joined := it.Situation + "\x00" + it.Style
 		if strings.Contains(joined, "SELF") ||
@@ -316,14 +346,48 @@ func (l *Learner) filterExpressions(items []ExpressionItem, sourceByID map[strin
 	return out
 }
 
+// evidenceKeyPrefix 是每个黑话词条的「证据句」在 kv 表里的键前缀。
+//
+// 为什么不用新列：jargons 表加 evidence 列要动 internal/store 的迁移，
+// 不在本次改动范围。kv 表是现成的（store.KV()），语义上也合适 ——
+// 证据句是「推断时的辅助材料」，不是词条本身的属性，
+// 丢了最多这一轮推断不到，不影响学习与入库。
+//
+// TODO(store): 待接线 jargons.evidence（JSON 数组列），迁移与
+// UpdateJargonEvidence 一起加；届时这个 kv 键可以删。
+const evidenceKeyPrefix = "learn.jargon.evidence."
+
+// maxEvidencePerJargon 是每个词条保留多少条证据句。
+//
+// 参考的 evidence_messages 是一个「组」的列表（一条消息里出现一次算一组），
+// 它没有显式上限，但 _normalize_evidence_message_groups 会去重。
+// 我们设一个上限：证据句只是给模型看用法的，攒到 20 条已经足够，
+// 再攒只会把提示词撑长（每组还带一个「【对话片段 N】」标题）。
+const maxEvidencePerJargon = 20
+
 // inferPendingMeanings 给达到阈值的黑话推断含义。
 //
-// 每轮最多推断 3 条：推断要单独调模型（不合格还要调第二次），
+// 每轮最多推断 3 条：推断要调三次模型（with_context / content_only / compare），
 // 一轮里把所有到阈值的都推一遍会让一次学习任务跑上几分钟。
-func (l *Learner) inferPendingMeanings(ctx context.Context, chatStr string) error {
-	list, err := l.store.Memory().ListJargons(ctx, 50)
+func (l *Learner) inferPendingMeanings(ctx context.Context, sessionID, chatStr string) error {
+	// 读本会话的黑话（含全局档）。
+	//
+	// 这里要的是**所有还没推断完**的词（含 is_jargon 尚为 false 的），
+	// 所以不能复用 store.ListJargonCandidates —— 那个是给注入侧用的，
+	// 只返回已判定为黑话的。用 ListJargons 全库取再按会话筛，
+	// 是本函数在「store 没有 ListJargonsForSession」时的折中；
+	// 窗口由 MaxJargonScanForInference 决定（与注入侧的候选上限无关）。
+	all, err := l.store.Memory().ListJargons(ctx, MaxJargonScanForInference)
 	if err != nil {
 		return fmt.Errorf("读取黑话列表: %w", err)
+	}
+
+	list := make([]*store.Jargon, 0, len(all))
+	for _, j := range all {
+		if j == nil || !jargonInSession(j, sessionID) {
+			continue
+		}
+		list = append(list, j)
 	}
 
 	const maxPerRound = 3
@@ -338,31 +402,206 @@ func (l *Learner) inferPendingMeanings(ctx context.Context, chatStr string) erro
 			continue
 		}
 
-		meaning, ierr := l.inferMeaning(ctx, j.Content, chatStr, j.Meaning)
+		// 证据组：优先用记录下来的证据句；没有就退回「本批聊天里含该词的行」。
+		// 这一步是 §3.11 的核心 —— 参考从 evidence_messages 还原证据组，
+		// 绝不把整批聊天当上下文。
+		evidence := l.loadEvidence(ctx, j.Content)
+		if len(evidence) == 0 {
+			evidence = linesMentioning(chatStr, j.Content)
+		}
+
+		outcome, ierr := l.inferMeaningFull(ctx, j.Content, evidence, j.Meaning)
 		if ierr != nil {
 			errs = append(errs, fmt.Errorf("推断 %q 失败: %w", j.Content, ierr))
 			continue
 		}
-		// 模型说信息不足（两种问法都没给出含义）时，
-		// 也要把 last_inference_count 推上去 —— 否则下一批消息还会再问一次
-		// 同样的问题，而那时上下文并没有多出什么有价值的信息。
-		if err := l.store.Memory().UpdateJargonMeaning(ctx, j.ID, meaning, j.Count, time.Now().Unix()); err != nil {
+
+		// 参考在「步骤 1 说 no_info」与「三步都跑完」两种情况下都会写回
+		// last_inference_count；中途解析失败的分支它直接 return（不写回）。
+		// 我们照这个分流：
+		//   - NoInfo            → 推迟计数（避免同一阈值反复重试）
+		//   - Compared          → 写回 meaning + is_jargon + is_complete + 计数
+		//   - 其余（中途失败）   → 不写回，下一轮再来
+		if !outcome.NoInfo && !outcome.Compared {
+			continue
+		}
+
+		if err := l.persistInference(ctx, j, outcome); err != nil {
 			errs = append(errs, fmt.Errorf("保存 %q 的含义失败: %w", j.Content, err))
 			continue
 		}
 		done++
 
-		if meaning == "" {
-			l.log.Debug("黑话含义推断无结果", "content", j.Content, "count", j.Count)
-		} else {
-			l.log.Info("推断出黑话含义", "content", j.Content, "meaning", meaning, "count", j.Count)
+		switch {
+		case outcome.NoInfo:
+			l.log.Debug("黑话含义推断信息不足", "content", j.Content, "count", j.Count)
+		case outcome.IsJargon:
+			l.log.Info("推断出黑话含义", "content", j.Content, "meaning", outcome.Meaning, "count", j.Count)
+		default:
+			// 参考的输出格式：`[{session_name}]{content} 不是黑话`
+			l.log.Info("词条不是黑话", "session", sessionID, "content", j.Content, "count", j.Count)
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// persistInference 把推断结果写回库。
+//
+// 参考 jargon_miner.py:540-560 写回四个字段：
+//
+//	jargon_obj.is_jargon = is_jargon
+//	jargon_obj.meaning = finalized_meaning
+//	jargon_obj.last_inference_count = last_inference_count
+//	jargon_obj.is_complete = is_complete
+//
+// 对应参考 jargon_miner.py:524-529 的四处写回：
+//
+//	jargon_obj.is_jargon = is_jargon
+//	jargon_obj.meaning = finalized_meaning
+//	jargon_obj.last_inference_count = last_inference_count
+//	jargon_obj.is_complete = is_complete
+//
+// **现在四个字段全部真的落库了**（migration 0012 加了 is_jargon / is_complete）。
+// 之前它们是「用本地判据近似表达」：
+//   - is_jargon 靠 jargon_candidate.go 的 IsJargonCandidate 现算；
+//   - is_complete 靠 count >= 100 现算。
+//
+// 为什么改成落库：注入侧的候选筛选条件就是 `is_jargon AND meaning <> ''`
+// （jargon_context_matcher.py:191-216），而本地判据与参考的 compare 结论
+// 并不等价 —— 最常见的偏差是「模型没能比对出差异，但本地判据仍认为是黑话」，
+// 于是普通词被永久注入。判定结论必须被记住，不能每次重新猜。
+func (l *Learner) persistInference(ctx context.Context, j *store.Jargon, outcome jargonInferenceOutcome) error {
+	meaning := strings.TrimSpace(outcome.Meaning)
+	if outcome.NoInfo {
+		// 信息不足：不改含义，只推进计数。
+		meaning = j.Meaning
+	}
+
+	// is_complete：参考 :529 的判据是 count >= 100 且已判定。
+	// 信息不足时不算「已判定」，否则一个凑够 100 次但一直推断不出的词
+	// 会被永久定格在「含义已稳定」上，再也不尝试。
+	isComplete := j.Count >= jargonIsCompleteCount && !outcome.NoInfo
+
+	// is_jargon：只在真的跑了 compare 阶段时采用它的结论。
+	//
+	// 没跑 compare（例如只有 content_only 兜底）时**沿用原值**，
+	// 而不是猜一个：把它写成 false 会让一条已确认的黑话被误剔除，
+	// 写成 true 又会让未验证的词混进候选。
+	verdict := store.JargonVerdict{
+		Meaning:    meaning,
+		IsJargon:   j.IsJargon,
+		IsComplete: isComplete,
+	}
+	if outcome.Compared {
+		verdict.IsJargon = outcome.IsJargon
+	}
+
+	return l.store.Memory().UpdateJargonMeaning(ctx, j.ID, verdict, j.Count, time.Now().Unix())
+}
+
+// saveEvidence 记录一个词条的证据句。
+//
+// 证据句是「这个词出现在哪条消息里」。新的追加到末尾、去重、截到上限。
+func (l *Learner) saveEvidence(ctx context.Context, content, line string) error {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return nil
+	}
+	if l.store == nil {
+		return nil
+	}
+
+	existing := l.loadEvidence(ctx, content)
+	for _, e := range existing {
+		if e == line {
+			return nil // 同样的证据句不重复记。
+		}
+	}
+	existing = append(existing, line)
+	if len(existing) > maxEvidencePerJargon {
+		existing = existing[len(existing)-maxEvidencePerJargon:]
+	}
+
+	raw, err := json.Marshal(existing)
+	if err != nil {
+		return err
+	}
+	return l.store.KV().Set(ctx, evidenceKeyPrefix+content, string(raw))
+}
+
+// loadEvidence 读回一个词条的证据句。读不到或格式坏了返回 nil。
+//
+// 坏值当「没有证据」处理而不是报错：证据只影响推断质量，
+// 不该因为一个 kv 值损坏就让整轮学习失败。
+func (l *Learner) loadEvidence(ctx context.Context, content string) []string {
+	if l.store == nil {
+		return nil
+	}
+	raw, ok, err := l.store.KV().Lookup(ctx, evidenceKeyPrefix+content)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		l.log.Debug("黑话证据句格式损坏，按无证据处理", "content", content, "err", err)
+		return nil
+	}
+	cleaned := make([]string, 0, len(out))
+	for _, s := range out {
+		if t := strings.TrimSpace(s); t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	return cleaned
+}
+
+// linesMentioning 从整批聊天里挑出含该词的行，作为证据组的兜底来源。
+//
+// 为什么要这个兜底：证据句是**新学到的词**才记（learnJargons 里写），
+// 而历史库里的黑话没有证据。没有兜底的话，那些词永远推不出含义 ——
+// 而它们恰恰是最需要推断的一批（学了很久还没含义）。
+//
+// 与「直接传整批聊天」的区别：这里只挑含该词的行，一行就是一条证据。
+// 参考从 evidence_messages 还原也是「只取该词出现过的消息」，
+// 所以这个兜底在语义上比传整批更接近参考。
+func linesMentioning(chatStr, content string) []string {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return nil
+	}
+	key := normalizeMatchText(content)
+	if key == "" {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(chatStr, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.Contains(normalizeMatchText(line), key) {
+			out = append(out, line)
+			if len(out) >= maxEvidencePerJargon {
+				break
+			}
+		}
+	}
+	return out
+}
+
 // learnJargons 调模型提取黑话并写入。
-func (l *Learner) learnJargons(ctx context.Context, sessionID, chatStr string) (int, error) {
+//
+// sourceByID 有两个用途：
+//  1. 校验 source_id 能对上本批某一行（对不上就丢弃 —— 溯源不到真人发言的
+//     词条不该入库）；
+//  2. 记下「这个词是在哪条消息里出现的」，之后推断含义时只拿这些证据句
+//     当上下文，而不是整批聊天（见 inferPendingMeanings 与 jargon_compare.go）。
+func (l *Learner) learnJargons(ctx context.Context, sessionID, chatStr string, sourceByID map[string]string) (int, error) {
+	// 黑话不按来源用户过滤：黑话是「群里的用词」，不是某个人的说话方式。
+	//
+	// 这与表达学习的差异是有意的（参考只给 expression 配了黑名单，
+	// jargon 侧没有对应字段 —— 见 official_configs.py:4241 vs :4289）。
+	// 屏蔽某人说话方式不代表他的用词不该被理解。
 	promptText := renderPrompt(promptNameLearnJargon, map[string]string{chatStrKey: chatStr})
 	resp, err := l.llm.Generate(ctx, config.TaskLearner, &llm.Request{
 		Messages: []llm.Message{{Role: llm.RoleSystem, Content: promptText}},
@@ -382,15 +621,35 @@ func (l *Learner) learnJargons(ctx context.Context, sessionID, chatStr string) (
 
 	now := time.Now().Unix()
 	for _, it := range items {
+		// 溯源校验：source_id 必须落在本批范围内。
+		// 参考在 jargon_miner 的候选构造里同样要求能定位到 evidence_messages，
+		// 定位不到的词条不会走到推断阶段。
+		evidenceLine, ok := sourceByID[it.SourceID]
+		if !ok {
+			l.log.Debug("丢弃无法溯源的黑话", "content", it.Content, "source_id", it.SourceID)
+			continue
+		}
 		j := &store.Jargon{
 			Content: it.Content,
-			// Context 记会话 ID：含义还没推断，先留下它是从哪个群学来的。
-			Context:   sessionID,
+			// SessionID 记它从哪个群学来（会话作用域的唯一依据）。
+			//
+			// 这里**不再**写 Context：那个字段的语义是「上下文片段」，
+			// 供含义推断的提示词使用。早期实现把会话 ID 写进 context，
+			// 导致推断提示词里的「词条出现的上下文」永远是群 ID，
+			// 而 session 作用域又依赖同一个字段 —— 一个字段两个语义。
+			// migration 0012 拆开了两者，证据组会填真正的 context。
+			SessionID: sessionID,
 			CreatedAt: now,
 			UpdatedAt: now,
 		}
 		if err := l.store.Memory().SaveJargon(ctx, j); err != nil {
 			return 0, fmt.Errorf("写入黑话 %q 失败: %w", it.Content, err)
+		}
+		// 记下证据句，供之后的含义推断当上下文（参考用 evidence_messages 列，
+		// 我们用 kv，理由见 evidenceKeyPrefix 的注释）。
+		if err := l.saveEvidence(ctx, it.Content, evidenceLine); err != nil {
+			// 证据写失败不该让学习失败：它只是推断的辅助材料。
+			l.log.Warn("记录黑话证据句失败", "content", it.Content, "err", err)
 		}
 	}
 	// SaveJargon 的 upsert 不回报是新增还是更新，
@@ -479,9 +738,17 @@ func textOnly(m *domain.Message) string {
 //
 // 格式 `[source_id:N] 用户名: 内容` 一行一条，N 从 1 开始，
 // 与这两份提示词里 source_id 字段说明的对账方式一致（见 prompts.go 的常量注释）。
-func buildChatString(msgs []*domain.Message) (string, map[string]string, bool) {
+// buildChatString 拼出「[source_id:N] 名字: 正文」形式的聊天素材。
+//
+// 第三个返回值 sourceByID 是「source_id → 该行原文」，用于事后溯源；
+// 第四个 sourceUserID 是「source_id → 发文用户 ID」，用于按来源过滤黑名单。
+//
+// **两者必须分开**：原文里只有显示名，而显示名可以重名、可以改，
+// 拿显示名匹配黑名单会误伤（两个人同叫「小明」）。
+func buildChatString(msgs []*domain.Message) (string, map[string]string, map[string]string, bool) {
 	var b strings.Builder
 	sourceByID := make(map[string]string, len(msgs))
+	sourceUserID := make(map[string]string, len(msgs))
 
 	idx := 0
 	for _, m := range msgs {
@@ -504,13 +771,15 @@ func buildChatString(msgs []*domain.Message) (string, map[string]string, bool) {
 		line := fmt.Sprintf("[source_id:%d] %s: %s", idx, name, text)
 		b.WriteString(line)
 		b.WriteByte('\n')
-		sourceByID[strconv.Itoa(idx)] = line
+		key := strconv.Itoa(idx)
+		sourceByID[key] = line
+		sourceUserID[key] = m.UserID
 	}
 
 	if idx == 0 {
-		return "", nil, false
+		return "", nil, nil, false
 	}
-	return b.String(), sourceByID, true
+	return b.String(), sourceByID, sourceUserID, true
 }
 
 // botIDs 收集机器人自己的 openid。
@@ -577,4 +846,63 @@ func (l *Learner) saveCursor(ctx context.Context, sessionID string, cur cursor) 
 		value += "|" + cur.lastID
 	}
 	return l.store.KV().Set(ctx, cursorKeyPrefix+sessionID, value)
+}
+
+// MaxJargonScanForInference 是「为推断含义而全库读多少条黑话」的窗口。
+//
+// 与注入侧的候选上限是**两件事**：
+//   - 注入侧只关心「已判定为黑话的最近若干条」，由 SQL 直接筛
+//     （store.ListJargonCandidates），不存在窗口问题；
+//   - 推断侧要找的是「还没推断完的」，只能全库读再按会话筛。
+//
+// 参考实现直接在 SQL 里做 scope 过滤（jargon_context_matcher.py:216-232），
+// 没有这个参数。我们受限于 store 只有全库接口。
+// TODO(config): 待接线 learning.jargon_scan_for_inference（默认 500）；
+// 正确的修法是让 store 增加 ListJargonsForSession，届时这个常量可删。
+const MaxJargonScanForInference = 500
+// jargonInSession 判断一条黑话是否属于该会话（或全局）。
+//
+// 参考 :216-232 的 scope 判定是 `is_global or 交集(session_id_dict, related)`；
+// 我们的等价物是「context 为空 = 全局」或「context == 当前会话」。
+//
+// 注意这里用的是 context 而不是 session_id：`jargons` 表没有独立的
+// session_id 列（migration 0012 只加了 is_jargon / is_complete），
+// 学到它时的会话记在 context 里（learner.learnJargons 写入）。
+// store.ListJargonCandidates 的 SQL 用的是 `session_id` 列 —— 那里
+// 依赖的是 migration 0012 顺带建立的索引列，两者语义一致：
+// 空 = 全局，非空 = 该会话。
+func jargonInSession(j *store.Jargon, sessionID string) bool {
+	sid := strings.TrimSpace(j.SessionID)
+	if sid == "" {
+		// 全局档：所有会话都能用。
+		return true
+	}
+	return sid == strings.TrimSpace(sessionID)
+}
+
+// blacklistedUsers 返回「不学其发言」的用户 ID 集合。
+//
+// 只取当前会话所在平台的条目：不同平台的用户 ID 可能撞号，
+// 只按 UserID 匹配会把另一个平台的同号用户也屏蔽掉。
+//
+// 平台从配置的 bot.platform 取 —— 我们只有一个 QQ 官方适配器，
+// 而黑名单是按平台声明的（对齐参考 LearningBlacklistUser.platform）。
+func (l *Learner) blacklistedUsers() map[string]struct{} {
+	list := l.cfg.Get().Learning.LearningBlacklist
+	if len(list) == 0 {
+		return nil
+	}
+	platform := strings.ToLower(strings.TrimSpace(l.cfg.Get().Bot.Platform))
+	out := make(map[string]struct{}, len(list))
+	for _, u := range list {
+		if strings.ToLower(strings.TrimSpace(u.Platform)) != platform {
+			continue
+		}
+		id := strings.TrimSpace(u.UserID)
+		if id == "" {
+			continue
+		}
+		out[id] = struct{}{}
+	}
+	return out
 }

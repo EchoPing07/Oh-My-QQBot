@@ -1,6 +1,8 @@
 package learning
 
 import (
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/llm"
+
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -18,6 +20,10 @@ type ExpressionItem struct {
 // JargonItem 是一条候选黑话。
 //
 // 字段与参考实现 parse_jargon_response 返回的 (content, source_id) 二元组对应。
+//
+// SourceID 是必需的：参考要求每个候选都能定位到「它出现在哪条消息」，
+// 定位不到的词条无法构造证据上下文（jargon_miner.py:276-324），
+// 也就不该走到推断阶段。learnJargons 用它记证据句。
 type JargonItem struct {
 	Content  string `json:"content"`
 	SourceID string `json:"source_id"`
@@ -72,7 +78,7 @@ func ParseJargons(raw string) ([]JargonItem, error) {
 
 // parseArray 是两种解析共用的骨架：剥壳、截取数组、反序列化。
 func parseArray[T any](raw string) ([]T, error) {
-	cleaned := stripCodeFence(raw)
+	cleaned := llm.StripCodeFence(raw)
 	if strings.TrimSpace(cleaned) == "" {
 		return nil, fmt.Errorf("模型响应为空")
 	}
@@ -89,27 +95,6 @@ func parseArray[T any](raw string) ([]T, error) {
 		return nil, fmt.Errorf("JSON 无效: %w（原文: %s）", err, preview(body))
 	}
 	return out, nil
-}
-
-// stripCodeFence 去掉 markdown 代码块围栏。
-//
-// 只处理最常见两种形态：```json ... ``` 整块包裹，以及 ``` 后面直接换行。
-// 不做更花哨的猜测 —— 截取 [ ... ] 那一步已经能把绝大多数废话刨掉。
-func stripCodeFence(s string) string {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "```") {
-		return s
-	}
-	// 拆掉开头那一行（``` 或 ```json）。
-	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-		s = s[nl+1:]
-	} else {
-		s = strings.TrimPrefix(s, "```")
-	}
-	if idx := strings.LastIndex(s, "```"); idx >= 0 {
-		s = s[:idx]
-	}
-	return strings.TrimSpace(s)
 }
 
 // normalizeStyle 去掉模型从提示词示例里带出来的「使用」前缀。

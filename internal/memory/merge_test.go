@@ -66,9 +66,8 @@ func TestMergeProfileDedupesPunctuation(t *testing.T) {
 - 喜欢摄影`
 
 	got := MergeProfile(existing, fresh)
-	_, bullets := ProfileStats(got)
-	if bullets != 1 {
-		t.Errorf("要点数 = %d，期望 1（标点差异不该算两条）", bullets)
+	if n := strings.Count(got, "喜欢摄影"); n != 1 {
+		t.Errorf("出现次数 = %d，期望 1（标点差异不该算两条）", n)
 	}
 }
 
@@ -212,27 +211,5 @@ func TestNormalizeBulletKey(t *testing.T) {
 	diff := []string{"喜欢摄影", "常拍照"}
 	if normalizeBulletKey(diff[0]) == normalizeBulletKey(diff[1]) {
 		t.Error("不同语义不该被归一化成同一个键")
-	}
-}
-
-// TestProfileStats 验证画像统计。
-func TestProfileStats(t *testing.T) {
-	text := `# 人物画像
-## 身份设定
-- 大二学生
-## 稳定了解
-- 喜欢摄影
-- 用旧胶片机
-## 相处偏好
-- 暂无`
-
-	sections, bullets := ProfileStats(text)
-
-	// 三个分节都出现过，但「暂无」不算要点，所以是 2 个有效分节、3 条要点。
-	if sections != 2 {
-		t.Errorf("有效分节 = %d，期望 2（相处偏好只有占位）", sections)
-	}
-	if bullets != 3 {
-		t.Errorf("要点数 = %d，期望 3", bullets)
 	}
 }

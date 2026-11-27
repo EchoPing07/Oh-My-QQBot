@@ -3,6 +3,7 @@ package emoji
 import (
 	"context"
 	"encoding/json"
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/config"
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/embedding"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/llm"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/store"
 )
@@ -263,9 +265,9 @@ func TestExtensionFor(t *testing.T) {
 
 // TestHashBytesStable 验证哈希的稳定性与区分度。
 func TestHashBytesStable(t *testing.T) {
-	a := hashBytes([]byte("abc"))
-	b := hashBytes([]byte("abc"))
-	c := hashBytes([]byte("abd"))
+	a := domain.HashHex([]byte("abc"))
+	b := domain.HashHex([]byte("abc"))
+	c := domain.HashHex([]byte("abd"))
 
 	if a != b {
 		t.Error("同内容应得同哈希")
@@ -317,7 +319,7 @@ func newTestManager(t *testing.T, mutate func(*config.Config)) (*testManager, *s
 	if err != nil {
 		t.Fatalf("复制配置失败: %v", err)
 	}
-	m := New(config.Wrap(cfg), db, buildClient(cloneForLLM, cfg.LLM.Providers[0].BaseURL))
+	m := New(config.Wrap(cfg), db, buildClient(cloneForLLM, cfg.LLM.Providers[0].BaseURL), embedding.New(config.Wrap(cfg)))
 	return &testManager{Manager: m}, db, dir
 }
 

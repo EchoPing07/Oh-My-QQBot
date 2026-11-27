@@ -199,15 +199,3 @@ func limitFor(title string) int {
 	}
 	return defaultMergeLimit
 }
-
-// ProfileStats 返回画像的简要统计，用于日志与 WebUI。
-func ProfileStats(profileText string) (sections, bullets int) {
-	parsed := parseProfileSections(profileText)
-	for _, title := range profileSectionTitles {
-		if n := len(parsed[title]); n > 0 {
-			sections++
-			bullets += n
-		}
-	}
-	return sections, bullets
-}

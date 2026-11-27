@@ -45,9 +45,9 @@ func NewSummarizer(cfg *config.Store, client *llm.Client, db *store.DB, emb *emb
 	}
 }
 
-// SummaryPayload 是模型返回的摘要结构。
+// summaryPayload 是模型返回的摘要结构。
 // 与参考实现的 MidTermMemorySummaryModel 对齐。
-type SummaryPayload struct {
+type summaryPayload struct {
 	Summary    string   `json:"summary"`
 	RecallCues []string `json:"recall_cues"`
 }
@@ -56,12 +56,31 @@ type SummaryPayload struct {
 //
 // sessionID / groupID 用于之后的定向检索。返回 nil 表示跳过（未达门槛或解析失败），
 // 调用方不应把它当成错误 —— 摘要失败不该影响正常回复。
+//
+// 增量：入口先读 `covered_until` 游标，把已被之前回想覆盖过的消息剔掉
+// （见 covered.go）。这修掉了一个「看起来在增量、其实每轮重总结」的问题：
+// store.LastCoveredUntil 以前生产零调用，只有测试在调。
 func (s *Summarizer) Summarize(ctx context.Context, sessionID, groupID string, msgs []*domain.Message) (*store.MemorySummary, error) {
 	if !s.cfg.Get().Memory.Enabled || !s.cfg.Get().Memory.SummaryEnabled {
 		return nil, nil
 	}
 	if s.store == nil {
 		return nil, nil
+	}
+
+	// 读游标失败不阻断摘要：降级为「不增量」比整个功能不可用要好。
+	covered, err := s.CoveredUntil(ctx, sessionID)
+	if err != nil {
+		s.log.Warn("读取回想游标失败，本轮不做增量过滤", "session", sessionID, "err", err)
+		covered = 0
+	}
+	if covered > 0 {
+		before := len(msgs)
+		msgs = filterUncovered(msgs, covered)
+		if len(msgs) != before {
+			s.log.Debug("回想过滤掉已被覆盖的消息",
+				"session", sessionID, "before", before, "after", len(msgs), "covered_until", covered)
+		}
 	}
 
 	selected := selectSummaryMessages(msgs, s.cfg.Get().Memory.SummaryMinMessages)
@@ -80,9 +99,38 @@ func (s *Summarizer) Summarize(ctx context.Context, sessionID, groupID string, m
 		return nil, fmt.Errorf("生成聊天回想失败: %w", err)
 	}
 
-	payload, err := ParseSummaryResponse(resp.Content)
-	if err != nil {
-		return nil, fmt.Errorf("解析聊天回想失败: %w", err)
+	payload, parseErr := ParseSummaryResponse(resp.Content)
+	if parseErr != nil {
+		// 首次失败重试一次，并显式禁止工具调用。
+		//
+		// 对应参考 `compaction.py:262-278`：首次抛异常后
+		// 往请求里追加 COMPACTION_RETRY_INSTRUCTION 再试一次。
+		//
+		// # 为什么要加那段指令
+		//
+		// 摘要失败最常见的原因不是「模型不会总结」，而是**它以为自己在聊天** ——
+		// utils 任务的模型如果被前面的上下文带动，会去调 reply/wait，
+		// 于是正文为空、JSON 解析失败。
+		// 重试时明确「这是摘要任务，禁止调用任何工具，不要执行此前 Planner 的
+		// 动作流程」，成功率差别很大。
+		//
+		// # 为什么只重试一次
+		//
+		// 第二次还失败说明这个模型/这条上下文根本产不出合法 JSON。
+		// 继续重试只是把同一次失败重复三遍，而每次都要花 token 与时间。
+		s.log.Warn("聊天回想首次失败，追加禁止工具调用的摘要指令后重试一次",
+			"session", sessionID, "err", parseErr)
+
+		retryMsgs := append(append([]llm.Message{}, promptMsgs...),
+			llm.Message{Role: "user", Content: CompactionRetryInstruction})
+		resp2, err2 := s.llm.Generate(ctx, config.TaskUtils, &llm.Request{Messages: retryMsgs})
+		if err2 != nil {
+			return nil, fmt.Errorf("生成聊天回想失败（重试）: %w", err2)
+		}
+		payload, parseErr = ParseSummaryResponse(resp2.Content)
+		if parseErr != nil {
+			return nil, fmt.Errorf("解析聊天回想失败（已重试一次）: %w", parseErr)
+		}
 	}
 	if strings.TrimSpace(payload.Summary) == "" {
 		return nil, nil
@@ -416,37 +464,18 @@ func describeMessages(msgs []*domain.Message) (timeRange string, participants []
 //
 // 模型经常把 JSON 包在 markdown 代码块里，或者前后加一句解释。
 // 参考实现用 json_repair 兜底，我们没有那个依赖，所以自己做「剥壳 + 取首尾对象」。
-func ParseSummaryResponse(raw string) (*SummaryPayload, error) {
-	cleaned := stripCodeFence(raw)
-	start := strings.Index(cleaned, "{")
-	end := strings.LastIndex(cleaned, "}")
-	if start < 0 || end <= start {
+func ParseSummaryResponse(raw string) (*summaryPayload, error) {
+	cleaned := llm.StripCodeFence(raw)
+	obj, ok := llm.ExtractJSONObject(cleaned)
+	if !ok {
 		return nil, fmt.Errorf("响应中没有 JSON 对象")
 	}
 
-	var payload SummaryPayload
-	if err := json.Unmarshal([]byte(cleaned[start:end+1]), &payload); err != nil {
+	var payload summaryPayload
+	if err := json.Unmarshal([]byte(obj), &payload); err != nil {
 		return nil, fmt.Errorf("JSON 无效: %w", err)
 	}
 	return &payload, nil
-}
-
-// stripCodeFence 去掉 markdown 代码块围栏。
-func stripCodeFence(s string) string {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "```") {
-		return s
-	}
-	// 去掉开头 ``` 及其后的语言标识那一行。
-	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-		s = s[nl+1:]
-	} else {
-		s = strings.TrimPrefix(s, "```")
-	}
-	if idx := strings.LastIndex(s, "```"); idx >= 0 {
-		s = s[:idx]
-	}
-	return strings.TrimSpace(s)
 }
 
 // normalizeCues 清洗召回线索：去空、去重、限条数。
@@ -475,3 +504,21 @@ func normalizeCues(cues []string) []string {
 // 注意：summaryPromptTemplate 已移到 internal/prompt/embedded/zh-CN/
 // mid_term_memory_summary.prompt（可在 WebUI 里直接改）。
 // 代码里只留 promptNameSummary 这个名字常量。
+
+// CompactionRetryInstruction 是摘要失败重试时追加的指令。
+//
+// 逐字对齐参考 `maisaka/context/compaction.py:31-38` 的
+// `COMPACTION_RETRY_INSTRUCTION`。
+//
+// 为什么必须逐字：它是一份「把模型从聊天模式拉回任务模式」的纠偏指令，
+// 每一句都在堵一个具体失败模式 ——
+// 「禁止调用任何工具」堵「它去调 reply」，
+// 「不要执行此前 Planner 的动作流程」堵「它接着上一轮的工具循环」，
+// 「不加代码块」堵「它把 JSON 包在 ```json 里」（而 ParseSummaryResponse
+// 虽然能剥代码块，但剥不干净时就会失败）。
+const CompactionRetryInstruction = "上一次未能生成可用的对话摘要。请重新根据前面的对话资料和摘要要求生成摘要。\n" +
+	"这是摘要任务，禁止调用任何工具，包括 reply、wait 或其他工具；" +
+	"不要执行或继续此前 Planner 的动作流程。\n" +
+	"直接输出合法的摘要 JSON 对象，不加代码块、分析或解释。" +
+	"使用 topics、background、progress、pending、agreements 五个分类，值均为字符串数组；" +
+	"没有内容的分类使用空数组。保留仍有用的实际对话信息，不要返回空摘要。"

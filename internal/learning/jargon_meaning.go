@@ -15,11 +15,14 @@ import (
 // 对应参考实现 refs/MaiBot/src/learners/jargon_miner.py 的 infer_meaning
 // 与 _should_infer_meaning。
 //
-// 为什么不「一学到就推断」：
+// 为什么不一「一学到就推断」：
 // 黑话的含义往往要靠多次不同语境的用法才能确定。只见过一次就下结论，
 // 大概率是错的，而且错的含义会一直留在库里被注入提示词。
 // 参考实现在命中次数达到 4 / 8 / 25 / 100 时才推断，
 // 次数越多上下文越充分，结论也越准。这里照抄同一套阈值。
+//
+// 完整的三步推断在 jargon_compare.go（with_context → content_only → compare），
+// 本文件保留阈值逻辑、单次推断与「两段式」的简化入口。
 
 // jargonInferenceThresholds 是触发含义推断的命中次数阈值。
 // 与参考实现的 JARGON_INFERENCE_THRESHOLDS 一致。
@@ -70,14 +73,17 @@ type inferenceResult struct {
 	NoInfo  bool   `json:"no_info"`
 }
 
-// inferMeaning 调模型推断黑话含义。
+// inferMeaning 调模型推断黑话含义（两段式的旧入口）。
 //
-// 两步，与参考实现一致：
-//  1. 带上下文推断（jargon_inference_with_context.prompt）
-//  2. 第一步说信息不足时，只凭词条本身再猜一次（jargon_inference_content_only.prompt）
+// 已被 inferMeaningFull（jargon_compare.go）取代：完整流程是
+// with_context → content_only → compare 三步，与参考
+// jargon_miner.py:428-569 一致。这个两段式版本**只保留给测试与
+// 需要「先粗猜一次」的场景**，生产路径不再使用它 ——
+// 生产路径在 learner.inferPendingMeanings 里走三步。
 //
-// 第二步的价值：很多黑话（yyds、绝绝子）脱离上下文也能猜，
-// 而上下文里常常只有一句「笑死」这种毫无信息量的用法。
+// 为什么不直接删：三段式里步骤 1+2 的请求构造与这里完全相同，
+// 保留一个「不花 compare 那次调用」的入口，在模型配额紧张时有用；
+// 但要注意它**没有交叉验证**，meaning 直接来自模型的一次回答。
 func (l *Learner) inferMeaning(ctx context.Context, content, contextText, previousMeaning string) (string, error) {
 	botName := l.cfg.Get().Bot.Nickname
 
@@ -89,10 +95,10 @@ func (l *Learner) inferMeaning(ctx context.Context, content, contextText, previo
 	}
 
 	promptText := renderPrompt(promptNameJargonWithContext, map[string]string{
-		"content":                     content,
-		"bot_name":                    botName,
-		"raw_content_list":            contextText,
-		"previous_meaning_section":    previousSection,
+		"content":                      content,
+		"bot_name":                     botName,
+		"raw_content_list":             contextText,
+		"previous_meaning_section":     previousSection,
 		"previous_meaning_instruction": previousInstruction,
 	})
 
@@ -129,16 +135,15 @@ func (l *Learner) inferOnce(ctx context.Context, prompt string) (*inferenceResul
 	}
 
 	raw := strings.TrimSpace(resp.Content)
-	start := strings.Index(raw, "{")
-	end := strings.LastIndex(raw, "}")
-	if start < 0 || end <= start {
+	obj, ok := llm.ExtractJSONObject(raw)
+	if !ok {
 		// 模型没给 JSON。可能是直接回了一句「我不确定」，
 		// 这不算错误，交给上层走第二步。
 		return nil, nil
 	}
 
 	var out inferenceResult
-	if err := json.Unmarshal([]byte(raw[start:end+1]), &out); err != nil {
+	if err := json.Unmarshal([]byte(obj), &out); err != nil {
 		return nil, fmt.Errorf("解析含义推断结果失败: %w", err)
 	}
 	return &out, nil
@@ -153,4 +158,3 @@ func (l *Learner) inferOnce(ctx context.Context, prompt string) (*inferenceResul
 // 只把模板转义的双花括号还原成单花括号（JSON 示例部分），其余一字不改。
 // 两份都用 prompt.Render 渲染：JSON 示例里的 {{ 与含引号的花括号片段
 // 会被 Render 原样跳过（见 prompt.replacePlaceholders 的判定）。
-

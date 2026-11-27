@@ -17,7 +17,7 @@ const (
 	promptNameAttachment = "reply_attachments"
 )
 
-// promptManager 是包级提示词来源。
+// promptScene 是包级提示词来源。
 //
 // 用包级变量而不是给每个构造器加参数：memory 包里有 4 个调用点、
 // 十几个测试在构造它们，逐个加参数只为了传同一个指针，
@@ -25,34 +25,13 @@ const (
 // 进程里只有一个 Manager（app.go 启动时创建），所以一次注入即可。
 //
 // 未注入（nil）时退回内嵌默认模板，不会 panic，也不会拿到空串。
-var promptManager *prompt.Manager
+var promptScene prompt.Scene
 
-// SetPromptManager 注入提示词管理器。
-//
-// 它只是个指针，读的时候现取，所以进程启动后随时调用都安全；
-// 但要在跑第一轮摘要之前调用，否则那一轮用的是内嵌默认文案。
-func SetPromptManager(m *prompt.Manager) { promptManager = m }
+// SetPromptManager 注入提示词管理器。要在跑第一轮摘要之前调用。
+func SetPromptManager(m *prompt.Manager) { promptScene.SetManager(m) }
 
-// promptTemplate 取模板内容。
-//
-// 三级兜底，绝不给调用方空串：
-//  1. 注入的 Manager（用户改过的版本）
-//  2. 内嵌默认模板（Manager 里一定也有一份，这里是防御性重复）
-//  3. 什么都没有时返回一句能看出问题的说明，而不是空 ——
-//     空 system prompt 会让模型行为完全不可预期，且日志里没有任何线索。
-func promptTemplate(name string) string {
-	if promptManager != nil {
-		if tmpl, ok := promptManager.Get(name); ok && tmpl != "" {
-			return tmpl
-		}
-	}
-	if tmpl, ok := prompt.EmbeddedDefault(name); ok && tmpl != "" {
-		return tmpl
-	}
-	return "（提示词 " + name + " 缺失，请检查 prompts 目录）"
-}
+func promptTemplate(name string) string { return promptScene.Template(name) }
 
-// renderPrompt 渲染一个模板。
 func renderPrompt(name string, values map[string]string) string {
-	return prompt.Render(promptTemplate(name), values)
+	return promptScene.Render(name, values)
 }
