@@ -31,3 +31,8 @@ docs/
 # 调试工具编译产物
 /layoutcheck.exe
 /uicheck.exe
+
+# go test -coverprofile 的产物（不要进版本库）
+/coverage
+/coverage.out
+*cov
