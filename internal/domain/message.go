@@ -55,8 +55,6 @@ type Segment struct {
 // 消息段构造辅助函数。
 
 func Text(s string) Segment          { return Segment{Type: SegmentText, Text: s} }
-func Image(url string) Segment       { return Segment{Type: SegmentImage, URL: url} }
-func Emoji(url string) Segment       { return Segment{Type: SegmentEmoji, URL: url} }
 func At(userID, name string) Segment { return Segment{Type: SegmentAt, UserID: userID, UserName: name} }
 func Reply(msgID string) Segment     { return Segment{Type: SegmentReply, MessageID: msgID} }
 
@@ -109,6 +107,18 @@ type Message struct {
 	// WebUI 的会话页也看不到机器人回过什么。
 	IsSelf bool `json:"is_self"`
 
+	// IsBot 表示这条消息是**别的机器人**发的（不是自己）。
+	//
+	// 与 IsSelf 的区别：IsSelf 是「我发的」，IsBot 是「机器人发的」。
+	// 两者都要单独判：全量群模式下群里可能有别的机器人，
+	// 不排除会造成两个机器人互相回下去（双方都看见对方的消息、
+	// 都判断该回、于是无限循环）。
+	//
+	// 来源是 QQ 事件的 author.bot（1.4.6 起下发）。
+	// 平台不下发这个字段时留 false —— 宁可与别的机器人对话，
+	// 也不要因为字段缺失把真人当机器人过滤掉。
+	IsBot bool `json:"is_bot"`
+
 	// ReceivedAt 是收到时刻。
 	ReceivedAt time.Time `json:"received_at"`
 
@@ -130,6 +140,17 @@ type Message struct {
 	// 放在 domain 里而不是 qq 包，是因为读写两头跨包：
 	// qq 包写入（codec），agent 包与 web 包都要读。
 	Additional map[string]string `json:"additional,omitempty"`
+
+	// QuotedImages 是引用消息里带的图片段（已下载，Binary 有值）。
+	//
+	// 为什么不并进 Segments：并进去会污染正文 —— BuildPlainText 会把
+	// 它们渲染成 [图片] 占位，于是模型以为**当前这条消息**带图；
+	// 下游的多模态判定也会误判。参考实现（plugin.py:1217-1232）
+	// 同样是把引用图单独放一个文本块。
+	//
+	// 生命周期只在内存里：MessageRepo.Save 会剥掉二进制（第 24 条），
+	// 这个字段本身也不落库 —— 引用图的价值就在当下那一轮。
+	QuotedImages []Segment `json:"quoted_images,omitempty"`
 }
 
 // additional 里与引用相关的键名。
@@ -159,6 +180,18 @@ const (
 	AdditionalQuotedSender = "quoted_sender"
 	// AdditionalReplyTo 是出站消息引用的目标消息编号。
 	AdditionalReplyTo = "reply_to"
+	// AdditionalAvatarURL 是发送者的头像地址。
+	//
+	// 来源两层，写入方都在 internal/qq：
+	//  1. QQ 事件里 author.avatar 直接下发时用它（参考实现 codec.py:88-90
+	//     把 author 的头像字段原样存进 additional_config）；
+	//  2. 事件没带时按 OpenID 拼官方头像路由
+	//     （参考实现 plugin.py:72 的 https://q.qlogo.cn/qqapp/{app_id}/{openid}/100）。
+	//
+	// 为什么放进 Additional 而不是单独一列：Additional 已经是落库字段，
+	// 加列要动 internal/store 的 messageColumns 与迁移，而头像只是展示信息，
+	// 不值得为它加一次迁移。放这里同样能跨重启存活。
+	AdditionalAvatarURL = "avatar_url"
 )
 
 // Reference 是一次发送要挂的引用。
@@ -290,6 +323,16 @@ func (k SessionKey) ID() string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// HashHex 返回内容的 sha256 十六进制摘要。
+//
+// qq 的入站媒体段与 emoji 的落盘去重共用这一个实现：
+// 两边必须产出完全一致的 key，否则 WebUI 按哈希查图永远对不上
+// （此前是两份逐字相同的拷贝，将来单边改动就是静默失配）。
+func HashHex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 func (k SessionKey) String() string {
 	return fmt.Sprintf("%s/%s/%s/%s", k.Platform, k.AccountID, k.Scope, k.TargetID)
 }
@@ -315,76 +358,4 @@ type Person struct {
 	CardName   string
 	FirstSeen  time.Time
 	LastSeenAt time.Time
-}
-
-// DisplayName 返回优先展示的名字。
-func (p *Person) DisplayName() string {
-	if p.CardName != "" {
-		return p.CardName
-	}
-	if p.Nickname != "" {
-		return p.Nickname
-	}
-	return p.UserID
-}
-
-// 角色常量，用于构造 LLM 上下文。
-const (
-	RoleSystem    = "system"
-	RoleUser      = "user"
-	RoleAssistant = "assistant"
-	RoleTool      = "tool"
-)
-
-// ToolCall 是一次工具调用请求。
-type ToolCall struct {
-	ID   string
-	Name string
-	// Args 是原始 JSON 字符串，交给工具自己解析。
-	Args string
-}
-
-// ToolResult 是一次工具执行结果。
-type ToolResult struct {
-	CallID  string
-	Name    string
-	Content string
-	// IsError 标记工具执行失败。
-	IsError bool
-}
-
-// ChatMessage 是喂给 LLM 的一条上下文消息。
-type ChatMessage struct {
-	Role string `json:"role"`
-
-	// Content 在 assistant 带工具调用时可能为空。
-	Content string `json:"content,omitempty"`
-
-	// ToolCalls 仅 assistant 使用。
-	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
-
-	// ToolCallID 仅 tool 角色使用。
-	ToolCallID string `json:"tool_call_id,omitempty"`
-
-	// Name 仅 tool 角色使用，标记来源工具。
-	Name string `json:"name,omitempty"`
-
-	// Images 是该条消息携带的图片 URL，用于多模态。
-	Images []string `json:"images,omitempty"`
-
-	// Timestamp 用于在提示词中标注时间。
-	Timestamp time.Time `json:"timestamp,omitempty"`
-}
-
-// HasToolCalls 判断 assistant 消息是否请求了工具。
-func (m ChatMessage) HasToolCalls() bool { return len(m.ToolCalls) > 0 }
-
-// RenderText 返回把工具调用也编码进去的文本形式，用于日志与调试。
-func (m ChatMessage) RenderText() string {
-	var b strings.Builder
-	b.WriteString(m.Content)
-	for _, call := range m.ToolCalls {
-		fmt.Fprintf(&b, "\n[tool_call %s %s]", call.Name, call.Args)
-	}
-	return b.String()
 }

@@ -2,8 +2,6 @@ package qq
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,9 +21,6 @@ import (
 // 参考实现：refs/MaiBot-QQ-Adapter/plugin.py 的 _download_attachment / _validate_media_url。
 
 const (
-	// maxInboundAttachments 是单条消息最多处理的附件数，与插件一致。
-	maxInboundAttachments = 10
-
 	// maxInboundMediaBytes 是单个附件的上限，与插件一致（20 MiB）。
 	maxInboundMediaBytes = 20 * 1024 * 1024
 
@@ -45,6 +40,11 @@ var (
 	trustedMediaSuffixes = []string{
 		"nt.qq.com",
 		"nt.qq.com.cn",
+		// ugcimg.cn 是 1.4.8 新增的第三个域（plugin.py:60 的
+		// TRUSTED_QQ_MEDIA_HOST_SUFFIXES）。漏了它的后果是
+		// 「命中 *.ugcimg.cn 的附件被白名单拒绝」→ 清 URL →
+		// 模型与 WebUI 都只看到一个空图块，而日志里只有一条 warn。
+		"ugcimg.cn",
 	}
 )
 
@@ -149,22 +149,40 @@ func downloadMedia(ctx context.Context, rawURL string) ([]byte, error) {
 	return data, nil
 }
 
-// hydrateInboundMedia 下载消息里的图片/表情段，把二进制填进去。
+// hydrateInboundMedia 下载消息里的图片/表情/语音/文件段，把二进制填进去。
 //
 // 为什么要填二进制而不是留 URL：
 //   - URL 会过期，后面 attach_pic 想复用就取不到了
 //   - 多模态请求需要 base64，本地有二进制才发得出去
+//   - 语音的原始音频如果不当场下，将来接 ASR/TTS 时历史语音全废
 //
-// 下载失败的段保留 URL、丢掉二进制，正文里的占位仍然成立，
-// 所以调用方不需要区分成功与失败。
+// # 下载失败的降级形态（对齐参考实现 plugin.py:1187-1189、1207-1211）
+//
+// 参考实现在下载失败时**把段换成纯文本**：
+//
+//	segments.append({"type": "text", "data": "[表情]" if is_emoji else "[图片]"})
+//	...
+//	elif transcript:
+//	    segments.append({"type": "text", "data": transcript})
+//	else:
+//	    segments.append({"type": "file", "data": ...})
+//
+// 即下游永远不会看到「没有二进制的 image 段」。我们原来保留原段只清 URL，
+// 后果是三处静默错位：
+//   - agent/prompt.go 跳过它（模型看到「用户发了个空图」）
+//   - web/api.go 仍标 HasMedia=true 但无 Src（WebUI 一个加载不出来的占位）
+//   - agent/runtime.go 的 pickImageBinary 取不到东西
+//
+// 现在按原类型换成纯文本占位：`[图片]` / `[表情包]` / `[语音]` / `[文件：x]`。
 func hydrateInboundMedia(ctx context.Context, msg *domain.Message, log logger) {
 	if msg == nil || len(msg.Segments) == 0 {
 		return
 	}
 
+	changed := false
 	for i := range msg.Segments {
 		seg := &msg.Segments[i]
-		if seg.Type != domain.SegmentImage && seg.Type != domain.SegmentEmoji {
+		if !isDownloadableSegment(seg.Type) {
 			continue
 		}
 		if len(seg.Binary) > 0 || seg.URL == "" {
@@ -173,14 +191,16 @@ func hydrateInboundMedia(ctx context.Context, msg *domain.Message, log logger) {
 
 		data, err := downloadMedia(ctx, seg.URL)
 		if err != nil {
-			log.Warn("入站图片下载失败，保留占位",
+			log.Warn("入站媒体下载失败，降级为文本占位",
 				"msg_id", msg.MessageID,
 				"kind", string(seg.Type),
 				"host", safeURLHost(seg.URL),
 				"err", err,
 			)
-			// URL 不留在内存里常驻：它有时效，留着反而误导后续逻辑。
-			seg.URL = ""
+			// 换成纯文本段：不留下一个「没有二进制的图片段」。
+			// URL 也不留 —— 它有时效，留着只会误导后续逻辑。
+			*seg = domain.Text(failedSegmentPlaceholder(*seg))
+			changed = true
 			continue
 		}
 		seg.Binary = data
@@ -191,23 +211,67 @@ func hydrateInboundMedia(ctx context.Context, msg *domain.Message, log logger) {
 		//
 		// 必须用 sha256，与 emoji.Manager.Collect 落盘用的哈希一致，
 		// 否则算出来的 key 对不上库里记录。
-		seg.Hash = sha256Hex(data)
+		seg.Hash = domain.HashHex(data)
 		// 下载成功也清掉 URL：后续链路一律用二进制，避免有人误用过期地址。
 		seg.URL = ""
 	}
 
-	// 多模态用：把图片二进制挂到 Message.Images 之外的路径由 llm 层负责，
-	// 这里只需要保证 Segments 里的 Binary 是齐的。
+	// 段被换过类型后正文要重算：BuildPlainText 是按段类型渲染的，
+	// 原来的 image 段会渲染成 [图片]，换成 text 段后内容来自 Text 字段。
+	// 不重算的话 msg.PlainText 会停在「有图」的旧结论上。
+	if changed {
+		msg.PlainText = domain.BuildPlainText(msg.Segments)
+	}
 }
 
-// sha256Hex 返回内容的 sha256 十六进制串。
+// failedSegmentPlaceholder 返回下载失败时要替换成的占位文本。
 //
-// 与 emoji.Manager 落盘用的哈希必须完全一致：
-// 那里是 hashBytes() 算 sha256 后 hex，这边如果换个算法（比如 sha1），
-// 算出来的 key 就永远对不上库里的 file_hash，图片显示不出来。
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+// 文案对齐参考实现与 domain.BuildPlainText 既有渲染：
+//   - image → `[图片]`
+//   - emoji → `[表情包]`（BuildPlainText 对 SegmentEmoji 用的就是这个）
+//   - voice → 有转写就用转写，没有才 `[语音]`
+//   - 其它 → `[文件：名]`
+func failedSegmentPlaceholder(seg domain.Segment) string {
+	switch seg.Type {
+	case domain.SegmentImage:
+		return "[图片]"
+	case domain.SegmentEmoji:
+		return "[表情包]"
+	case domain.SegmentVoice:
+		// 转写文字本来就在 Text 里（codec 写入 "[语音: xxx]"）。
+		// 它是语音唯一留下的信息量，不能因为音频下载失败就一起丢。
+		if t := strings.TrimSpace(seg.Text); t != "" {
+			return t
+		}
+		return "[语音]"
+	default:
+		if t := strings.TrimSpace(seg.Text); t != "" {
+			return t
+		}
+		return "[文件]"
+	}
+}
+
+// isDownloadableSegment 判断某种消息段要不要在入站时立刻下载。
+//
+// 语音必须下载，这一条曾经漏过，后果很严重：
+// media.go 早期只处理 image / emoji，语音段只有 URL 从不下载，
+// 于是「原始音频 100% 丢弃」。参考实现 plugin.py:1192-1212 的做法是
+// 转写文本与原始音频同时保留（注释：「QQ 的转写随原音传递，避免重复识别」），
+// 下载失败时降级顺序是 voice（带音频）→ text（只有转写）→ file（什么都没有）。
+//
+// 我们不做 TTS，所以出站语音没有；但入站原始音频必须留 ——
+// 不留的话，将来接 ASR 时历史语音全部无从回补。
+//
+// 文件段暂不下载：QQ 的文件可能是几十 MB，入站全下会拖住网关事件循环。
+// 参考实现也只在需要时才取（file_url 走 _download_outbound_file）。
+func isDownloadableSegment(t domain.SegmentType) bool {
+	switch t {
+	case domain.SegmentImage, domain.SegmentEmoji, domain.SegmentVoice:
+		return true
+	default:
+		return false
+	}
 }
 
 // normalizeSegmentMime 按文件头修正消息段的 MIME。

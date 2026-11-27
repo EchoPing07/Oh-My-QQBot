@@ -2,7 +2,6 @@ package domain
 
 import (
 	"strings"
-	"unicode"
 )
 
 // 媒体占位前缀，用于判断一条消息是否只有媒体没有文字。
@@ -91,19 +90,6 @@ func hasMediaPlaceholderPrefix(s string) bool {
 	return false
 }
 
-// ContainsQuestion 判断文本是否带问号。
-func ContainsQuestion(text string) bool {
-	return strings.ContainsAny(text, "?？")
-}
-
-// ContainsAtOther 判断文本里是否出现了 @ 但不是在 @ 机器人。
-func ContainsAtOther(text string, hasAtBot bool) bool {
-	if hasAtBot {
-		return false
-	}
-	return strings.Contains(text, "@")
-}
-
 // RenderAt 把 at 段渲染成可读文本。
 func RenderAt(seg Segment) string {
 	name := seg.UserName
@@ -111,9 +97,4 @@ func RenderAt(seg Segment) string {
 		name = seg.UserID
 	}
 	return "@" + name
-}
-
-// NormalizeSpace 去掉首尾空白并合并连续空白。
-func NormalizeSpace(s string) string {
-	return strings.Join(strings.FieldsFunc(s, unicode.IsSpace), " ")
 }

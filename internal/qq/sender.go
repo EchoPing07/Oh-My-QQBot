@@ -6,7 +6,9 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"math/rand"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
@@ -19,21 +21,77 @@ const md5_10mBytes = 10002432
 // maxImageBytes 是单张图片上限，与插件一致（20 MB）。
 const maxImageBytes = 20 * 1024 * 1024
 
+// 官方消息类型。取值与参考实现完全一致，不要改。
+//
+// 显式声明成 int 而不是无类型常量：这些值要放进 map[string]any 发给平台，
+// 无类型常量入 map 后会被推成 int，而比较时若用 any(常量) 又可能推成别的
+// 整数类型，导致「值明明相等却不相等」这种极难发现的 bug。
+const (
+	// msgTypeText 是纯文本消息。
+	msgTypeText int = 0
+	// msgTypeMarkdown 是 markdown 消息，@ 只能靠它渲染。
+	//
+	// 关键约束：markdown 消息不能携带 message_reference（引用），
+	// 否则 Mac QQ / 部分手机 QQ 会把正文重复渲染一遍（引用卡片 + 纯文本）。
+	// 见参考实现 plugin.py:1928 的注释。
+	msgTypeMarkdown int = 2
+	// msgTypeMedia 是富媒体消息（图片/语音/文件）。
+	msgTypeMedia int = 7
+)
+
 // Sender 负责出站发送。
 // 对应插件的 handle_qq_official_gateway / _claim_passive_fields / _upload_image。
 type Sender struct {
 	client  *Client
 	passive *passiveTracker
 	log     *logx.Logger
+
+	// proactiveMu 保护 proactiveSeq。
+	//
+	// 主动消息的 msg_seq 是全局共享的一个游标，而发送发生在多个会话的
+	// runtime 协程里（每个会话一个），必须加锁。
+	proactiveMu sync.Mutex
+	// proactiveSeq 是主动消息的 msg_seq 游标。
+	//
+	// 初值随机（对齐参考实现 plugin.py:167 的
+	// `self._proactive_msg_seq = random.randrange(10000)`）：
+	// 平台对「同一个 target + 同一个 msg_seq」可能做去重，
+	// 每次进程启动都从 1 开始的话，重启后第一条主动消息
+	// 与重启前那条同号，可能被静默吞掉。
+	proactiveSeq int
 }
+
+// proactiveSeqMod 是主动消息 msg_seq 的回绕周期。
+//
+// 对齐参考实现 plugin.py:2059 的 `self._proactive_msg_seq % 10000 + 1`，
+// 取值区间是 [1, 10000]。
+const proactiveSeqMod = 10000
 
 // NewSender 创建发送器。
 func NewSender(client *Client) *Sender {
 	return &Sender{
-		client:  client,
-		passive: newPassiveTracker(),
-		log:     logx.Get("qq.sender"),
+		client:       client,
+		passive:      newPassiveTracker(),
+		log:          logx.Get("qq.sender"),
+		proactiveSeq: rand.Intn(proactiveSeqMod),
 	}
+}
+
+// nextProactiveSeq 返回下一个主动消息序号。
+//
+// 对应参考实现 plugin.py:2057-2060 的 _proactive_fields：
+//
+//	self._proactive_msg_seq = self._proactive_msg_seq % 10000 + 1
+//	return {"msg_seq": self._proactive_msg_seq}
+//
+// 为什么必须递增而不是一直用 1：主动消息不携带 msg_id，
+// 平台拿 msg_seq 做幂等去重。永远发 1 等于「第一条之后的主动消息
+// 全被判成重复」，表现是「主动发言偶尔完全没反应」。
+func (s *Sender) nextProactiveSeq() int {
+	s.proactiveMu.Lock()
+	defer s.proactiveMu.Unlock()
+	s.proactiveSeq = s.proactiveSeq%proactiveSeqMod + 1
+	return s.proactiveSeq
 }
 
 // RecordInbound 记录入站消息，开启被动回复窗口。
@@ -58,7 +116,10 @@ func (s *Sender) RecordInbound(scene, target, messageID string, at time.Time) {
 // 引用段在 splitOutbound 里被直接 continue 丢掉，发送请求里从来没有
 // message_reference。
 func (s *Sender) Send(ctx context.Context, scene, target string, segments []domain.Segment, passiveTo string, quote domain.Reference) (domain.SendResult, error) {
-	parts := splitOutbound(segments)
+	parts, err := splitOutbound(segments)
+	if err != nil {
+		return domain.SendResult{}, err
+	}
 	if len(parts) == 0 {
 		return domain.SendResult{}, fmt.Errorf("出站消息为空")
 	}
@@ -81,7 +142,7 @@ func (s *Sender) Send(ctx context.Context, scene, target string, segments []doma
 				return domain.SendResult{}, err
 			}
 			body = map[string]any{
-				"msg_type": 7,
+				"msg_type": msgTypeMedia,
 				"media":    map[string]any{"file_info": fileInfo},
 			}
 		} else {
@@ -96,17 +157,48 @@ func (s *Sender) Send(ctx context.Context, scene, target string, segments []doma
 		//
 		// 参考实现同理：uni_message_sender.py 的 ReplyComponent 是
 		// insert(0, ...)，只插入一次，不按分段重复。
-		if i == 0 && !quote.IsZero() {
+		//
+		// 但 msg_type=2 的 markdown 消息（带 @ 的那种）不能挂引用。
+		// 参考实现 plugin.py:1928 的原文注释：
+		//   「msg_type=2 的 markdown（含 @ 段）携带引用会在 Mac QQ / 部分手机 QQ
+		//     重复渲染正文（卡片 + 纯文本），因此 markdown 不挂引用，文本/图片照常」
+		// 判定条件就是 supports_reference = body.get("msg_type") != 2。
+		//
+		// 我们第一版漏了这条，于是「@ + 引用」的回复在 Mac QQ 上会看到
+		// 正文出现两遍：一次在引用卡片里，一次在正文里。
+		// supportsReference 判断这条消息能不能挂引用。
+		//
+		// body["msg_type"] 是 any，里面可能是 int / int64 / float64 / 字符串
+		// （取决于谁写进去的、有没有经过 JSON 往返）。直接和常量比较时，
+		// 不同类型的整数永远不相等 —— 表现是「值明明是 2 却判定支持引用」，
+		// 于是 markdown 又挂上了引用，双渲染问题复发。
+		// 统一走 codec.go 里已有的 looseInt 归一化后再比。
+		supportsReference := looseInt(body["msg_type"]) != msgTypeMarkdown
+		if i == 0 && supportsReference && !quote.IsZero() {
 			body["message_reference"] = map[string]any{"message_id": quote.RefIdx}
 		}
 
-		// 占用被动回复序号。
+		// 占用被动回复额度；拿不到就走主动消息。
 		//
 		// 注意这里用的是 passiveTo，不是 quote.RefIdx：前者是「占谁的额度」，
 		// 后者是「引用谁」。两者指向两条不同的消息，且键空间不同。
+		//
+		// 对齐参考实现 plugin.py:1941-1943：
+		//
+		//	passive_fields = await self._claim_passive_fields(scene, route_target, reply_to)
+		//	if not passive_fields:
+		//	    passive_fields = self._proactive_fields()
+		//
+		// 即：**没有被动额度时降级为主动消息，而不是放弃发送、也不是
+		// 借用别的消息的 msg_id**。主动消息不带 msg_id（没有可回复的锚点），
+		// 但必须带一个递增的 msg_seq，否则平台按 msg_seq=1 去重把它吞掉。
 		if msgID, seq, ok := s.passive.Claim(scene, target, passiveTo); ok {
 			body["msg_id"] = msgID
 			body["msg_seq"] = seq
+		} else {
+			body["msg_seq"] = s.nextProactiveSeq()
+			s.log.Debug("无被动回复额度，改发主动消息",
+				"scene", scene, "target", target, "passive_to", passiveTo)
 		}
 
 		var resp struct {
@@ -150,7 +242,22 @@ type outboundPart struct {
 //   - 每个图片/表情段单独成为一个 media 部分
 //   - reply 段跳过（引用由 msg_id 表达）
 //   - 不支持的段类型直接报错，不静默丢弃
-func splitOutbound(segments []domain.Segment) []outboundPart {
+//
+// # 为什么改成返回错误
+//
+// 参考实现 codec.py:511-512 对不认识的段是 raise：
+//
+//	raise ValueError(f"出站暂不支持 {segment.get('type')} 消息段，...")
+//
+// 图片段没有二进制或格式认不出也是 raise（codec.py:601-609）。
+// 我们原来是 continue —— 后果是「回复里说要发图，然后什么都没发」，
+// 而调用方拿到的是发送成功。静默丢弃比报错难查得多：
+// 日志里一行异常都没有，只能靠用户反馈「你没发图」。
+//
+// 注意内部/agent 侧对错误的处理已经就位：正文通常已先发出去了，
+// 附件失败只记日志（agent/runtime.go 的「正文已发出、附件失败只记日志」），
+// 所以报错不会让一条已经送达的回复变成失败。
+func splitOutbound(segments []domain.Segment) ([]outboundPart, error) {
 	var (
 		out         []outboundPart
 		textBuf     strings.Builder
@@ -167,12 +274,12 @@ func splitOutbound(segments []domain.Segment) []outboundPart {
 		var body map[string]any
 		if useMarkdown {
 			body = map[string]any{
-				"msg_type": 2,
+				"msg_type": msgTypeMarkdown,
 				"markdown": map[string]any{"content": text},
 			}
 		} else {
 			body = map[string]any{
-				"msg_type": 0,
+				"msg_type": msgTypeText,
 				"content":  text,
 			}
 		}
@@ -207,13 +314,14 @@ func splitOutbound(segments []domain.Segment) []outboundPart {
 
 		case domain.SegmentImage, domain.SegmentEmoji:
 			flushText()
+			// 对齐参考实现 codec.py:601-609：缺二进制、认不出格式都是 raise，
+			// 文案也照抄（「出站<类型>段缺少二进制数据」/「不是可识别的图片格式」）。
 			if len(seg.Binary) == 0 {
-				// 没有二进制数据时跳过，避免整条消息发送失败。
-				continue
+				return nil, fmt.Errorf("出站%s段缺少二进制数据", segmentTypeLabel(seg.Type))
 			}
 			ext := detectImageExt(seg.Binary)
 			if ext == "" {
-				continue
+				return nil, fmt.Errorf("出站%s段不是可识别的图片格式", segmentTypeLabel(seg.Type))
 			}
 			name := seg.URL
 			if name == "" {
@@ -229,21 +337,67 @@ func splitOutbound(segments []domain.Segment) []outboundPart {
 		case domain.SegmentText:
 			textBuf.WriteString(seg.Text)
 
+		case domain.SegmentVoice, domain.SegmentFile, domain.SegmentForward:
+			// 出站语音依赖 TTS（既定不做），文件/视频没有产品入口（AGENTS 第 50 条）。
+			// 以前这里 continue，改成报错以对齐参考实现 codec.py:511-512 ——
+			// 「明确不支持」要让人看见，而不是变成一条静默少发的内容。
+			return nil, fmt.Errorf("出站暂不支持 %s 消息段，仅支持文本、@、图片与表情",
+				segmentTypeLabel(seg.Type))
+
 		default:
-			// 语音、文件、转发都不支持，跳过而不是让整条消息失败。
-			continue
+			// 未知类型同样报错：将来 domain 加新段类型时，
+			// 写发送层的人会立刻看到错误，而不是「消息发出去了但少一段」。
+			return nil, fmt.Errorf("出站暂不支持 %q 消息段，仅支持文本、@、图片与表情",
+				string(seg.Type))
 		}
 	}
 	flushText()
 
-	return out
+	return out, nil
+}
+
+// segmentTypeLabel 把段类型翻成参考实现里用的中文说法。
+//
+// 参考实现的报错文案是「出站暂不支持 {type} 消息段」，那里的 type 是
+// python 的 image/emoji/voice/file/forward。我们按同样的词形给出，
+// 这样对着参考实现排查时能一一对上。
+func segmentTypeLabel(t domain.SegmentType) string {
+	switch t {
+	case domain.SegmentImage:
+		return "image"
+	case domain.SegmentEmoji:
+		return "emoji"
+	case domain.SegmentVoice:
+		return "voice"
+	case domain.SegmentFile:
+		return "file"
+	case domain.SegmentForward:
+		return "forward"
+	default:
+		return string(t)
+	}
 }
 
 // uploadImage 按官方分片上传流程上传图片，返回用于 msg_type=7 的 file_info。
 //
 // 流程：upload_prepare 取预签名分片 URL → 逐片 PUT 并 upload_part_finish
 // → 携带 upload_id 调用 files 合并。
+//
+// 全部分片请求走 300 秒超时（client.doUpload / uploadHTTP），
+// 对齐参考实现 plugin.py:57-58 的「富媒体上传独立超时」。
 func (s *Sender) uploadImage(ctx context.Context, basePath string, binary []byte, fileName string) (string, error) {
+	// 函数自身也守一次大小边界。
+	//
+	// Send 在调用前已经判过一次，但 uploadImage 是包内可复用的底层函数，
+	// 只靠调用方守边界意味着加一个新调用方就会漏掉 ——
+	// 参考实现 py 侧切片对越界是静默截断，我们这边越界直接 panic。
+	if len(binary) == 0 {
+		return "", fmt.Errorf("图片内容为空，无法上传")
+	}
+	if len(binary) > maxImageBytes {
+		return "", fmt.Errorf("图片大小 %d 超过上限 %d", len(binary), maxImageBytes)
+	}
+
 	md5Full := md5.Sum(binary)
 	sha1Full := sha1.Sum(binary)
 
@@ -274,7 +428,7 @@ func (s *Sender) uploadImage(ctx context.Context, basePath string, binary []byte
 		"sha1":      hex.EncodeToString(sha1Full[:]),
 		"md5_10m":   hex.EncodeToString(md5_10m[:]),
 	}
-	if err := s.client.do(ctx, "POST", basePath+"/upload_prepare", prepareBody, &rawPrepare); err != nil {
+	if err := s.client.doUpload(ctx, "POST", basePath+"/upload_prepare", prepareBody, &rawPrepare); err != nil {
 		return "", fmt.Errorf("图片预上传失败: %w", err)
 	}
 
@@ -318,13 +472,27 @@ func (s *Sender) uploadImage(ctx context.Context, basePath string, binary []byte
 		if !strings.HasPrefix(part.PresignedURL, "https://") {
 			return "", fmt.Errorf("QQ 图片分片 %d 的预签名地址无效", part.Index)
 		}
-		offset := (part.Index - indexBase) * blockSize
-		end := offset + blockSize
-		if offset >= len(binary) {
+
+		// offset / end 用 int64 算。
+		//
+		// 原来用 int：`end := offset + blockSize` 只夹了上界，
+		// 当 blockSize 大到使 end 溢出成负数时（looseInt 不拒绝极端值，
+		// 而 blockSize 直接来自 upload_prepare 响应，是外部数据），
+		// `end > len(binary)` 为假 → `binary[offset:end]` 里 end < offset
+		// → **panic: slice bounds out of range**，一个畸形响应带走整个进程。
+		// 参考实现（plugin.py:2185-2188）靠 Python 切片自动截断 + `if not chunk`
+		// 报「分片超出文件范围」，我们用 int64 + 双重判定达到同样效果。
+		offset := int64(part.Index-indexBase) * int64(blockSize)
+		end := offset + int64(blockSize)
+		if offset < 0 || offset >= int64(len(binary)) {
 			return "", fmt.Errorf("QQ 图片分片 %d 超出文件范围", part.Index)
 		}
-		if end > len(binary) {
-			end = len(binary)
+		if end > int64(len(binary)) {
+			end = int64(len(binary))
+		}
+		// 第二个判定同时兜住「溢出成负」与「夹取后仍不合法」两种情况。
+		if end <= offset {
+			return "", fmt.Errorf("QQ 图片分片 %d 超出文件范围", part.Index)
 		}
 		chunk := binary[offset:end]
 
@@ -340,7 +508,7 @@ func (s *Sender) uploadImage(ctx context.Context, basePath string, binary []byte
 			"block_size": fmt.Sprint(len(chunk)),
 			"md5":        hex.EncodeToString(chunkMD5[:]),
 		}
-		if err := s.client.do(ctx, "POST", basePath+"/upload_part_finish", finishBody, nil); err != nil {
+		if err := s.client.doUpload(ctx, "POST", basePath+"/upload_part_finish", finishBody, nil); err != nil {
 			return "", fmt.Errorf("QQ 图片分片 %d 确认失败: %w", part.Index, err)
 		}
 	}
@@ -354,7 +522,7 @@ func (s *Sender) uploadImage(ctx context.Context, basePath string, binary []byte
 		"file_name":    fileName,
 		"upload_id":    uploadID,
 	}
-	if err := s.client.do(ctx, "POST", basePath+"/files", filesBody, &filesResp); err != nil {
+	if err := s.client.doUpload(ctx, "POST", basePath+"/files", filesBody, &filesResp); err != nil {
 		return "", fmt.Errorf("QQ 图片合并失败: %w", err)
 	}
 	if filesResp.FileInfo == "" {
@@ -364,12 +532,15 @@ func (s *Sender) uploadImage(ctx context.Context, basePath string, binary []byte
 }
 
 // putPresigned 上传一个分片到预签名地址。
+//
+// 走 uploadHTTP（300 秒）：单个 5 MiB 分片在慢上行链路上
+// 用 30 秒大概率超时，而超时后整条发送就失败了。
 func (s *Sender) putPresigned(ctx context.Context, url string, data []byte) error {
 	req, err := newPutRequest(ctx, url, data)
 	if err != nil {
 		return err
 	}
-	resp, err := s.client.http.Do(req)
+	resp, err := s.client.uploadHTTP.Do(req)
 	if err != nil {
 		return err
 	}
@@ -378,41 +549,6 @@ func (s *Sender) putPresigned(ctx context.Context, url string, data []byte) erro
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return nil
-}
-
-// MuteResult 是禁言操作的结果。
-type MuteResult struct {
-	Success bool
-	Error   string
-}
-
-// MuteUser 禁言群成员。
-// 对应插件 tool_mute 的 restrict_chat_setting 调用。
-func (s *Sender) MuteUser(ctx context.Context, groupOpenID, memberOpenID string, duration time.Duration) error {
-	// 官方接口按 RFC3339 到期时间设置禁言，最长 30 天。
-	expireAt := time.Now().UTC().Add(duration).Format("2006-01-02T15:04:05Z")
-
-	body := map[string]any{
-		"members": []map[string]any{
-			{
-				"op":             "add",
-				"member_openid":  memberOpenID,
-				"mute_expire_at": expireAt,
-			},
-		},
-	}
-	return s.client.do(ctx, "POST",
-		fmt.Sprintf("/v2/groups/%s/restrict_chat_setting", groupOpenID), body, nil)
-}
-
-// RecallMessage 撤回消息。
-// 对应插件 recall_message：群与单聊路径不同。
-func (s *Sender) RecallMessage(ctx context.Context, scene, target, messageID string) error {
-	basePath := fmt.Sprintf("/v2/groups/%s", target)
-	if scene != "group" {
-		basePath = fmt.Sprintf("/v2/users/%s", target)
-	}
-	return s.client.do(ctx, "DELETE", fmt.Sprintf("%s/messages/%s", basePath, messageID), nil, nil)
 }
 
 func isAllDigits(s string) bool {

@@ -93,7 +93,10 @@ func newSenderForTest(t *testing.T) (*Sender, *captureServer) {
 	client.accessToken = "test-token"
 	client.tokenExpires = time.Now().Add(time.Hour)
 	// 预签名上传走的是自签证书的 TLS server，需要它的客户端。
+	// 富媒体上传三个端点与分片 PUT 都走 uploadHTTP（300 秒超时那份），
+	// 所以两个客户端都要换掉，只换 http 会让上传请求拿不到自签证书。
 	client.http = presignSrv.Client()
+	client.uploadHTTP = presignSrv.Client()
 
 	return NewSender(client), cap
 }
@@ -295,5 +298,80 @@ func TestSendRefusesEmptySegments(t *testing.T) {
 	sender, _ := newSenderForTest(t)
 	if _, err := sender.Send(context.Background(), "group", "g", nil, "", domain.Reference{}); err == nil {
 		t.Fatal("空消息应报错")
+	}
+}
+
+// TestSendMarkdownOmitsMessageReference 是「引用双渲染」的回归。
+//
+// 带 @ 的回复必须走 msg_type=2 的 markdown 消息（否则 <@openid> 显示成
+// 代码原文），而 markdown 消息携带 message_reference 会让 Mac QQ /
+// 部分手机 QQ 把正文重复渲染一遍（引用卡片 + 纯文本）。
+//
+// 参考实现 plugin.py:1928 的处理：
+//
+//	supports_reference = body.get("msg_type") != 2
+//	if index == 0 and supports_reference: reference_fields = ...
+//
+// 我们第一版漏了这条，只判断了 index == 0。
+func TestSendMarkdownOmitsMessageReference(t *testing.T) {
+	sender, cap := newSenderForTest(t)
+
+	// At 段会强制走 markdown（msg_type=2）。
+	_, err := sender.Send(context.Background(), "group", "group-1",
+		[]domain.Segment{
+			domain.At("user-openid", "小明"),
+			domain.Text("收到"),
+		}, "", domain.Ref("REFIDX_target"))
+	if err != nil {
+		t.Fatalf("发送失败: %v", err)
+	}
+
+	bodies := cap.snapshot()
+	if len(bodies) == 0 {
+		t.Fatal("没有发出任何请求")
+	}
+
+	// 找到 markdown 那条，断言它没有挂引用。
+	var markdownSeen bool
+	for _, body := range bodies {
+		if looseInt(body["msg_type"]) != msgTypeMarkdown {
+			continue
+		}
+		markdownSeen = true
+		if _, has := body["message_reference"]; has {
+			t.Fatalf("markdown 消息不该携带 message_reference（会导致客户端重复渲染正文），body = %v", body)
+		}
+	}
+	if !markdownSeen {
+		t.Fatalf("没有出现 msg_type=2 的消息，实际 bodies = %v", bodies)
+	}
+}
+
+// TestSendTextStillWritesReference 与上一条成对：纯文本仍然要挂引用。
+//
+// 修「markdown 不挂引用」时很容易顺手把引用全关掉，
+// 那样带 @ 的回复不重复渲染了，但普通回复也不再引用 —— 两边都要守。
+func TestSendTextStillWritesReference(t *testing.T) {
+	sender, cap := newSenderForTest(t)
+
+	_, err := sender.Send(context.Background(), "group", "group-1",
+		[]domain.Segment{domain.Text("收到")}, "", domain.Ref("REFIDX_target"))
+	if err != nil {
+		t.Fatalf("发送失败: %v", err)
+	}
+
+	bodies := cap.snapshot()
+	if len(bodies) != 1 {
+		t.Fatalf("请求数 = %d，期望 1", len(bodies))
+	}
+	if looseInt(bodies[0]["msg_type"]) != msgTypeText {
+		t.Fatalf("msg_type = %v，期望 %d（纯文本）", bodies[0]["msg_type"], msgTypeText)
+	}
+	ref, ok := bodies[0]["message_reference"].(map[string]any)
+	if !ok {
+		t.Fatalf("纯文本消息应当携带引用，body = %v", bodies[0])
+	}
+	if got := ref["message_id"]; got != "REFIDX_target" {
+		t.Errorf("message_reference.message_id = %v，期望 REFIDX_target", got)
 	}
 }

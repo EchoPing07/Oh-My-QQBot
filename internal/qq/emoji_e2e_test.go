@@ -45,7 +45,7 @@ func TestEmojiInboundChain(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("表情包消息不应解码失败: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestDecodeEmojiWithNumericFields(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("数字字段不该让解码失败: %v", err)
 	}

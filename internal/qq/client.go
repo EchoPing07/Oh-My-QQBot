@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,6 +42,24 @@ func IsMessageEvent(event string) bool {
 	return IsGroupEvent(event) || event == C2CMessageEvent
 }
 
+// mediaUploadTimeout 是单个富媒体上传请求的超时。
+//
+// 逐字对齐参考实现 plugin.py:57-58 的 MEDIA_UPLOAD_TIMEOUT_SEC = 300.0，
+// 连注释一起抄：**富媒体上传独立设置超时，避免沿用消息会话的 20 秒总超时**。
+// 一个 20 MiB 的图在慢上行链路上用 30 秒大概率超时，表现是
+// 「机器人说要发图，然后报发送失败」。
+//
+// 注意：不要直接把全局 30 秒改大 —— 那会让网关与普通 API 也一直挂着，
+// 超时必须能被打断（AGENTS 第 70 条）。
+const mediaUploadTimeout = 300 * time.Second
+
+// ErrUnauthorized 表示平台拒绝了当前 access token。
+//
+// 单独一个哨兵错误的原因：调用方（网关重连循环）要能分清
+// 「凭据问题」与「一般网络故障」。参考实现 plugin.py:848-850 在 HTTP 401 时
+// 清空缓存 token 后重试，我们同样需要这个分支。
+var ErrUnauthorized = errors.New("QQ access token 已失效")
+
 // APIError 是 OpenAPI 返回的错误。
 type APIError struct {
 	StatusCode int
@@ -55,6 +74,17 @@ func (e *APIError) Error() string {
 		e.Path, e.StatusCode, e.Code, e.Message)
 }
 
+// Unwrap 让 HTTP 401 能被 errors.Is(err, ErrUnauthorized) 识别。
+//
+// 为什么用 Unwrap 而不是另造一个错误类型：现有调用方（admin.go:162）
+// 已经在用 errors.As 取 *APIError 读平台错误码，换类型会让那条路断掉。
+func (e *APIError) Unwrap() error {
+	if e.StatusCode == http.StatusUnauthorized {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
 // Client 是 OpenAPI 客户端。
 // 对应插件里的 _authorize / _api_post / _upload_image。
 type Client struct {
@@ -63,9 +93,21 @@ type Client struct {
 	appSecret string
 	http      *http.Client
 
+	// uploadHTTP 专供富媒体上传（upload_prepare / 分片 PUT / upload_part_finish / files）。
+	//
+	// 与 http 分开只因为超时不同（见 mediaUploadTimeout）：
+	// 上传走 300 秒，普通 API 与网关地址请求仍是 30 秒。
+	uploadHTTP *http.Client
+
 	mu           sync.Mutex
 	accessToken  string
 	tokenExpires time.Time
+
+	// groupNames 是群名缓存（见 group.go）。
+	//
+	// 放在 Client 上而不是 Adapter 上：群名是「平台侧信息」，
+	// 与账号绑定，而 Client 本来就是账号级实例。
+	groupNames *groupNameCache
 }
 
 // NewClient 创建 OpenAPI 客户端。
@@ -74,10 +116,12 @@ func NewClient(baseURL, appID, appSecret string) *Client {
 		baseURL = "https://api.bot.qq.com"
 	}
 	return &Client{
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		appID:     appID,
-		appSecret: appSecret,
-		http:      &http.Client{Timeout: 30 * time.Second},
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		appID:      appID,
+		appSecret:  appSecret,
+		http:       &http.Client{Timeout: 30 * time.Second},
+		uploadHTTP: &http.Client{Timeout: mediaUploadTimeout},
+		groupNames: newGroupNameCache(),
 	}
 }
 
@@ -141,6 +185,24 @@ func (c *Client) Token(ctx context.Context) (string, error) {
 	return c.accessToken, nil
 }
 
+// InvalidateToken 让当前缓存的访问凭证立即作废。
+//
+// 对应参考实现 plugin.py:890-892 的 _invalidate_token：
+//
+//	self._access_token = ""
+//	self._token_expires_at = 0.0
+//
+// 为什么必须有这个入口：凭据被改掉、被平台吊销（4004 / 401）时，
+// 只靠「过期才刷新」要等最长 7200 秒才会换新的 ——
+// 这段时间里每一次请求都拿同一个坏 token 去撞墙，
+// 表现是「机器人一直报鉴权失败，重启才好」。
+func (c *Client) InvalidateToken() {
+	c.mu.Lock()
+	c.accessToken = ""
+	c.tokenExpires = time.Time{}
+	c.mu.Unlock()
+}
+
 // GatewayURL 获取 WebSocket 网关地址。
 // 对应插件 _connect 里的 GET /gateway。
 func (c *Client) GatewayURL(ctx context.Context) (string, error) {
@@ -159,6 +221,19 @@ func (c *Client) GatewayURL(ctx context.Context) (string, error) {
 // do 是统一的 OpenAPI 调用。
 // 对应插件 _api_post：HTTP 错误时带上平台错误码与说明抛出。
 func (c *Client) do(ctx context.Context, method, path string, payload, out any) error {
+	return c.doWithClient(ctx, c.http, method, path, payload, out)
+}
+
+// doUpload 是富媒体上传专用的 OpenAPI 调用。
+//
+// 只有 uploadImage 的四个请求（upload_prepare / upload_part_finish / files）
+// 走这里，超时放大到 mediaUploadTimeout。
+func (c *Client) doUpload(ctx context.Context, method, path string, payload, out any) error {
+	return c.doWithClient(ctx, c.uploadHTTP, method, path, payload, out)
+}
+
+// doWithClient 是 do 的实际实现，按客户端区分超时。
+func (c *Client) doWithClient(ctx context.Context, hc *http.Client, method, path string, payload, out any) error {
 	token, err := c.Token(ctx)
 	if err != nil {
 		return err
@@ -182,7 +257,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload, out any) 
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("QQ 接口请求失败 %s: %w", path, err)
 	}
@@ -191,6 +266,15 @@ func (c *Client) do(ctx context.Context, method, path string, payload, out any) 
 	raw, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode >= 400 {
+		// 401 说明当前 token 已经不可用（被吊销、AppSecret 被改、
+		// 或平台侧换了密钥）。对齐参考实现 plugin.py:848-850：
+		// 立刻清空缓存，下一次调用自己会重新申请。
+		//
+		// 只清缓存不重试：这里重试会把「凭据真的错了」变成
+		// 一次鉴权请求 + 一次业务请求的循环，日志刷屏且掩盖根因。
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.InvalidateToken()
+		}
 		var errBody struct {
 			Code    any    `json:"code"`
 			Message string `json:"message"`
@@ -217,9 +301,15 @@ func (c *Client) do(ctx context.Context, method, path string, payload, out any) 
 	return nil
 }
 
+// truncate 截断错误响应正文，便于放进 APIError.Raw。
+//
+// 必须按 rune 切：按 byte 切会把汉字劈成非法 UTF-8，
+// 这个值随后要进 JSON 日志，坏字节会让整条日志解析失败
+// （同 AGENTS.md 第 21 条的教训）。
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n]
+	return string(r[:n])
 }

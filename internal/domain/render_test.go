@@ -43,12 +43,12 @@ func TestBuildPlainText(t *testing.T) {
 		},
 		{
 			name:     "图片占位",
-			segments: []Segment{Image("http://x/1.png")},
+			segments: []Segment{Segment{Type: SegmentImage, URL: "http://x/1.png"}},
 			want:     "[图片]",
 		},
 		{
 			name:     "表情包占位",
-			segments: []Segment{Emoji("http://x/1.gif")},
+			segments: []Segment{Segment{Type: SegmentEmoji, URL: "http://x/1.gif"}},
 			want:     "[表情包]",
 		},
 		{
@@ -154,45 +154,6 @@ func TestIsMediaPlaceholderOnly(t *testing.T) {
 	}
 }
 
-// TestContainsQuestion 覆盖中英文问号判定。
-func TestContainsQuestion(t *testing.T) {
-	cases := []struct {
-		text string
-		want bool
-	}{
-		{"在吗？", true},
-		{"are you ok?", true},
-		{"好的", false},
-		{"", false},
-	}
-	for _, c := range cases {
-		if got := ContainsQuestion(c.text); got != c.want {
-			t.Errorf("ContainsQuestion(%q) = %v，期望 %v", c.text, got, c.want)
-		}
-	}
-}
-
-// TestContainsAtOther 覆盖「@ 了别人」的判定。
-func TestContainsAtOther(t *testing.T) {
-	cases := []struct {
-		name     string
-		text     string
-		hasAtBot bool
-		want     bool
-	}{
-		{"@ 了机器人不算别人", "@木木 你好", true, false},
-		{"没 @ 机器人但文本有 @", "@小明 你好", false, true},
-		{"完全没 @", "你好", false, false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := ContainsAtOther(c.text, c.hasAtBot); got != c.want {
-				t.Errorf("ContainsAtOther(%q, %v) = %v，期望 %v", c.text, c.hasAtBot, got, c.want)
-			}
-		})
-	}
-}
-
 // TestRenderAt 覆盖 at 段渲染的回退。
 func TestRenderAt(t *testing.T) {
 	if got := RenderAt(At("u1", "小明")); got != "@小明" {
@@ -200,23 +161,5 @@ func TestRenderAt(t *testing.T) {
 	}
 	if got := RenderAt(At("u1", "")); got != "@u1" {
 		t.Errorf("无名时 RenderAt() = %q，期望 %q", got, "@u1")
-	}
-}
-
-// TestNormalizeSpace 覆盖空白归一化。
-func TestNormalizeSpace(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
-	}{
-		{"  你好   世界  ", "你好 世界"},
-		{"a\tb\nc", "a b c"},
-		{"   ", ""},
-		{"", ""},
-	}
-	for _, c := range cases {
-		if got := NormalizeSpace(c.in); got != c.want {
-			t.Errorf("NormalizeSpace(%q) = %q，期望 %q", c.in, got, c.want)
-		}
 	}
 }

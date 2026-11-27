@@ -2,7 +2,6 @@ package qq
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
 )
@@ -24,28 +23,4 @@ func (a *Adapter) SendSegments(ctx context.Context, scene, target string, segmen
 		return domain.SendResult{}, nil
 	}
 	return a.sender.Send(ctx, scene, target, segments, passiveTo, quote)
-}
-
-// SendImage 发送一张图片。
-func (a *Adapter) SendImage(ctx context.Context, scene, target string, binary []byte, passiveTo string) ([]string, error) {
-	res, err := a.sender.Send(ctx, scene, target, []domain.Segment{
-		{Type: domain.SegmentImage, Binary: binary},
-	}, passiveTo, domain.Reference{})
-	if err != nil {
-		return nil, err
-	}
-	return res.MessageIDs, nil
-}
-
-// Mute 禁言群成员。
-func (a *Adapter) Mute(ctx context.Context, groupOpenID, memberOpenID string, seconds int) error {
-	if seconds <= 0 {
-		return fmt.Errorf("禁言时长必须为正整数")
-	}
-	return a.sender.MuteUser(ctx, groupOpenID, memberOpenID, secondsDuration(seconds))
-}
-
-// Recall 撤回消息。
-func (a *Adapter) Recall(ctx context.Context, scene, target, messageID string) error {
-	return a.sender.RecallMessage(ctx, scene, target, messageID)
 }

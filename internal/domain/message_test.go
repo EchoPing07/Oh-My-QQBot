@@ -3,11 +3,7 @@ package domain
 // 本文件覆盖 domain 的消息模型：会话 ID、作用域、发送者判定与渲染。
 // 只新建测试文件，不修改生产代码。
 
-import (
-	"strings"
-	"testing"
-	"time"
-)
+import "testing"
 
 // TestSessionKeyIDStable 防的是「同样输入得到不同 session_id」，
 // 那会导致每次重启都新建一条聊天流，上下文全部丢失。
@@ -136,58 +132,6 @@ func TestMessageIsSelf(t *testing.T) {
 	// 但这条记录确实是机器人发的。
 	if !(&Message{UserID: "old-bot-id", IsSelf: true}).IsFromBot(map[string]struct{}{"new-bot-id": {}}) {
 		t.Error("IsSelf 标记为 true 时应判定为自己，即使账号对不上")
-	}
-}
-
-// TestPersonDisplayNameFallback 校验三级回退：群名片 → 昵称 → 用户 ID。
-func TestPersonDisplayNameFallback(t *testing.T) {
-	cases := []struct {
-		name string
-		p    Person
-		want string
-	}{
-		{"优先群名片", Person{UserID: "u1", Nickname: "小明", CardName: "小明同学"}, "小明同学"},
-		{"无名片用昵称", Person{UserID: "u1", Nickname: "小明"}, "小明"},
-		{"都为空用 ID", Person{UserID: "u1"}, "u1"},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := c.p.DisplayName(); got != c.want {
-				t.Errorf("DisplayName() = %q，期望 %q", got, c.want)
-			}
-		})
-	}
-}
-
-// TestChatMessageRenderText 覆盖工具调用编码与 HasToolCalls，
-// 日志与调试依赖它。
-func TestChatMessageRenderText(t *testing.T) {
-	plain := ChatMessage{Role: RoleUser, Content: "你好"}
-	if got, want := plain.RenderText(), "你好"; got != want {
-		t.Errorf("RenderText() = %q，期望 %q", got, want)
-	}
-	if plain.HasToolCalls() {
-		t.Error("没有工具调用时 HasToolCalls() 应为 false")
-	}
-
-	withCalls := ChatMessage{
-		Role:    RoleAssistant,
-		Content: "我想回复",
-		ToolCalls: []ToolCall{
-			{ID: "c1", Name: "reply", Args: `{"msg_id":"m1"}`},
-			{ID: "c2", Name: "wait", Args: `{"seconds":3}`},
-		},
-		Timestamp: time.Unix(0, 0),
-	}
-	got := withCalls.RenderText()
-	for _, want := range []string{"我想回复", "[tool_call reply {\"msg_id\":\"m1\"}]", "[tool_call wait {\"seconds\":3}]"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("RenderText() = %q，缺少 %q", got, want)
-		}
-	}
-	if !withCalls.HasToolCalls() {
-		t.Error("有工具调用时 HasToolCalls() 应为 true")
 	}
 }
 

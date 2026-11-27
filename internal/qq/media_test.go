@@ -45,7 +45,7 @@ func TestDecodeImageOnlyMessageKept(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("纯图片消息不应解码失败: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestDecodeImageWithTextKeepsBoth(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestDecodeAnimatedEmojiBecomesEmojiSegment(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestDecodeVoiceKeepsASRText(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestDecodeFileAttachmentKeptAsPlaceholder(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("文件消息不应解码失败: %v", err)
 	}
@@ -223,6 +223,10 @@ func TestValidateMediaURLRejects(t *testing.T) {
 }
 
 // TestValidateMediaURLAccepts 防：白名单写得太严，正常地址也被拒。
+//
+// ugcimg.cn 是 1.4.8 新增的第三个受信任后缀（plugin.py:60）。
+// 漏掉它的后果是「命中 *.ugcimg.cn 的附件被白名单拒绝 → 清 URL →
+// 模型与 WebUI 都只看到一个空图块」，而日志里只有一条 warn。
 func TestValidateMediaURLAccepts(t *testing.T) {
 	cases := []string{
 		"https://grouppro.grouppro.qq.com/a.png",
@@ -230,6 +234,10 @@ func TestValidateMediaURLAccepts(t *testing.T) {
 		"https://x.nt.qq.com/a.jpg",
 		"https://nt.qq.com/a.jpg",
 		"https://GROUPPRO.grouppro.qq.com/a.png",
+		// §2.7：1.4.8 的第三个受信任媒体域。
+		"https://ugcimg.cn/a.jpg",
+		"https://multimedia.ugcimg.cn/download?fileid=abc",
+		"https://UGCIMG.cn/a.jpg",
 	}
 	for _, u := range cases {
 		if err := validateMediaURL(u); err != nil {
@@ -238,8 +246,102 @@ func TestValidateMediaURLAccepts(t *testing.T) {
 	}
 }
 
-// TestHydrateInboundMediaSkipsUntrusted 防：下载失败时把整条消息搞没，
-// 或者在没有二进制时仍然清掉 URL 导致后续彻底没有线索。
+// TestValidateMediaURLRejectsLookalikeUgcimg 守 ugcimg.cn 的加白没有放开边界。
+//
+// 新增后缀最容易顺手放开的两种写法：
+//   - 只做 strings.Contains 而不是「等于或点号后缀」
+//   - 忘了 https / 443 的既有校验
+func TestValidateMediaURLRejectsLookalikeUgcimg(t *testing.T) {
+	cases := []string{
+		"https://ugcimg.cn.evil.com/a.jpg",
+		"https://evilugcimg.cn/a.jpg",
+		"http://ugcimg.cn/a.jpg",
+		"https://ugcimg.cn:8080/a.jpg",
+		"https://user:pw@ugcimg.cn/a.jpg",
+	}
+	for _, u := range cases {
+		if err := validateMediaURL(u); err == nil {
+			t.Errorf("%q 应被拒绝", u)
+		}
+	}
+}
+
+// TestHydrateInboundMediaReplacesFailedWithText 是 §2.9 的回归。
+//
+// 参考实现（plugin.py:1187-1189、1207-1211）在下载失败时**把段换成纯文本**，
+// 下游永远不会看到「没有二进制的 image 段」。我们原来只清 URL 保留原段，
+// 副作用在三处：model 看到「用户发了个空图」/ WebUI 标 HasMedia 但无 Src /
+// pickImageBinary 取不到东西。
+func TestHydrateInboundMediaReplacesFailedWithText(t *testing.T) {
+	cases := []struct {
+		name    string
+		seg     domain.Segment
+		wantTxt string
+	}{
+		{
+			name:    "图片失败变 [图片]",
+			seg:     domain.Segment{Type: domain.SegmentImage, URL: "https://evil.example.com/x.png"},
+			wantTxt: "[图片]",
+		},
+		{
+			name:    "表情失败变 [表情包]",
+			seg:     domain.Segment{Type: domain.SegmentEmoji, URL: "https://evil.example.com/e.png"},
+			wantTxt: "[表情包]",
+		},
+		{
+			name:    "语音失败保留转写",
+			seg:     domain.Segment{Type: domain.SegmentVoice, URL: "https://evil.example.com/v.wav", Text: "[语音: 今天天气不错]"},
+			wantTxt: "[语音: 今天天气不错]",
+		},
+		{
+			name:    "语音无转写变 [语音]",
+			seg:     domain.Segment{Type: domain.SegmentVoice, URL: "https://evil.example.com/v.wav"},
+			wantTxt: "[语音]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := &domain.Message{
+				MessageID: "m1",
+				Segments: []domain.Segment{
+					tc.seg,
+					domain.Text("你好"),
+				},
+			}
+			msg.PlainText = domain.BuildPlainText(msg.Segments)
+
+			hydrateInboundMedia(t.Context(), msg, nopLogger{})
+
+			if len(msg.Segments) != 2 {
+				t.Fatalf("段数 = %d，期望 2（失败只换类型，不增不减）", len(msg.Segments))
+			}
+			got := msg.Segments[0]
+			if got.Type != domain.SegmentText {
+				t.Errorf("失败段类型 = %q，期望 text（不留没有二进制的媒体段）", got.Type)
+			}
+			if got.Text != tc.wantTxt {
+				t.Errorf("失败段文本 = %q，期望 %q", got.Text, tc.wantTxt)
+			}
+			if got.URL != "" {
+				t.Errorf("失败段仍留着 URL = %q（有时效，留着会误导后续逻辑）", got.URL)
+			}
+			if len(got.Binary) != 0 {
+				t.Error("失败段不该有二进制")
+			}
+			// 正文要跟着重算，否则 PlainText 停在「有图」的旧结论上。
+			if !strings.Contains(msg.PlainText, tc.wantTxt) {
+				t.Errorf("PlainText = %q，应含 %q", msg.PlainText, tc.wantTxt)
+			}
+			if !strings.Contains(msg.PlainText, "你好") {
+				t.Errorf("PlainText = %q，文本段应保留", msg.PlainText)
+			}
+		})
+	}
+}
+
+// TestHydrateInboundMediaSkipsUntrusted 守「下载失败不把整条消息搞没」，
+// 并且失败段按 §2.9 换成文本占位。
 func TestHydrateInboundMediaSkipsUntrusted(t *testing.T) {
 	msg := &domain.Message{
 		MessageID: "m1",
@@ -255,7 +357,10 @@ func TestHydrateInboundMediaSkipsUntrusted(t *testing.T) {
 		t.Error("不可信域名不应被下载")
 	}
 	if len(msg.Segments) != 2 {
-		t.Errorf("段数 = %d，期望 2（下载失败不改结构）", len(msg.Segments))
+		t.Errorf("段数 = %d，期望 2（下载失败不改段数）", len(msg.Segments))
+	}
+	if msg.Segments[0].Type != domain.SegmentText || msg.Segments[0].Text != "[图片]" {
+		t.Errorf("失败段 = %+v，期望 text 段 \"[图片]\"", msg.Segments[0])
 	}
 	if msg.Segments[1].Text != "你好" {
 		t.Error("文本段不应被改动")
@@ -274,8 +379,10 @@ func TestBuildAttachmentSegmentsCapsCount(t *testing.T) {
 	}
 
 	segments, labels := buildAttachmentSegments(atts, "")
-	if len(segments) > maxInboundAttachments {
-		t.Errorf("段数 = %d，超过上限 %d", len(segments), maxInboundAttachments)
+	// 上限在 codec.go 的 buildAttachmentSegments 里（局部 const maxAttachments = 10）。
+	const wantMax = 10
+	if len(segments) > wantMax {
+		t.Errorf("段数 = %d，超过上限 %d", len(segments), wantMax)
 	}
 	if len(labels) != len(segments) {
 		t.Errorf("标签数 %d 与段数 %d 不一致", len(labels), len(segments))
@@ -304,7 +411,7 @@ func TestPersistedSegmentsDropBinary(t *testing.T) {
 		}]
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -372,7 +479,7 @@ func TestDecodeAttachmentSizeAsNumberDoesNotDropMessage(t *testing.T) {
 				}]
 			}`
 
-			got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+			got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 			if err != nil {
 				t.Fatalf("附件字段类型变化不该让整条消息解码失败: %v", err)
 			}
@@ -412,7 +519,7 @@ func TestDecodeEmojiTagOnlyContentBecomesEmojiSegment(t *testing.T) {
 				}]
 			}`
 
-			got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+			got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 			if err != nil {
 				t.Fatalf("解码失败: %v", err)
 			}
@@ -440,7 +547,7 @@ func TestDecodeEmojiAttachmentTypeIsEmoji(t *testing.T) {
 				}]
 			}`
 
-			got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+			got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 			if err != nil {
 				t.Fatalf("解码失败: %v", err)
 			}
@@ -494,5 +601,124 @@ func TestDetectContentTypeRecognizesGIF(t *testing.T) {
 	// 所依赖的前提：http.DetectContentType 能认出 GIF。
 	if got := http.DetectContentType(gif); got != "image/gif" {
 		t.Fatalf("前提不成立：DetectContentType = %q，期望 image/gif", got)
+	}
+}
+
+// TestVoiceSegmentIsDownloadable 是「入站语音原始音频被丢弃」的回归。
+//
+// 曾经的 bug：hydrateInboundMedia 只处理 SegmentImage / SegmentEmoji，
+// 语音段只有 URL 从不下载，下载完也没有消费者 —— 原始音频 100% 丢弃。
+//
+// 参考实现 plugin.py:1192-1212 的做法是「转写文本与原始音频同时保留」，
+// 注释原文：「宿主从消息段重建正文；QQ 的转写随原音传递，避免重复识别」。
+//
+// 我们不做 TTS，所以出站语音没有；但入站原始音频必须留 ——
+// 不留的话，将来接 ASR 时历史语音全部无从回补。
+//
+// 这条测试断言的是「语音在可下载集合里」。它比直接测 hydrate 更稳：
+// hydrate 要走真实 HTTPS 到受信任域名，测试里没法注入；
+// 而丢音频的根因恰恰是这个集合漏了 voice。
+func TestVoiceSegmentIsDownloadable(t *testing.T) {
+	if !isDownloadableSegment(domain.SegmentVoice) {
+		t.Fatal("语音段必须可下载：否则入站原始音频会被 100% 丢弃")
+	}
+
+	// 图片与表情本来就要下载，别在改动中弄丢。
+	for _, typ := range []domain.SegmentType{domain.SegmentImage, domain.SegmentEmoji} {
+		if !isDownloadableSegment(typ) {
+			t.Fatalf("%q 段必须可下载", typ)
+		}
+	}
+
+	// 文本与 @ 不下载（没有 URL 可下）。
+	for _, typ := range []domain.SegmentType{domain.SegmentText, domain.SegmentAt, domain.SegmentReply} {
+		if isDownloadableSegment(typ) {
+			t.Fatalf("%q 段不该进入下载流程", typ)
+		}
+	}
+
+	// 文件段刻意不下载：QQ 的文件可能几十 MB，入站全下会拖住网关事件循环。
+	if isDownloadableSegment(domain.SegmentFile) {
+		t.Fatal("文件段不该在入站时全量下载（可能几十 MB，拖住网关循环）")
+	}
+}
+
+// TestDecodeVoiceTextFormat 守语音正文格式与参考实现一致。
+//
+// 参考实现（plugin.py:1192-1212）：
+//
+//	transcript = f"[语音: {voice_text}]" if voice_text else ""
+//
+// 要点是**没有转写时留空串**，不写成 "[语音]"。
+// 理由在注释里：「宿主从消息段重建正文；QQ 的转写随原音传递」——
+// 转写是正文的一部分，纯占位会让模型以为这条语音什么都没说。
+func TestDecodeVoiceTextFormat(t *testing.T) {
+	payload := `{
+		"id": "msg-voice",
+		"content": "",
+		"group_openid": "group-abc",
+		"author": {"member_openid": "user-1", "username": "小明"},
+		"attachments": [{
+			"content_type": "voice",
+			"voice_wav_url": "https://grouppro.grouppro.qq.com/v.wav",
+			"asr_refer_text": "今天天气不错"
+		}]
+	}`
+
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+
+	var found bool
+	for _, seg := range got.Message.Segments {
+		if seg.Type != domain.SegmentVoice {
+			continue
+		}
+		found = true
+		if seg.Text != "[语音: 今天天气不错]" {
+			t.Errorf("语音段 Text = %q，期望 %q（对齐参考实现的 [语音: xxx] 格式）",
+				seg.Text, "[语音: 今天天气不错]")
+		}
+	}
+	if !found {
+		t.Fatal("没有解出语音段")
+	}
+
+	// 正文里也要带转写，否则模型看不到这句说了什么。
+	if !strings.Contains(got.Message.PlainText, "今天天气不错") {
+		t.Errorf("正文 = %q，应包含语音转写", got.Message.PlainText)
+	}
+}
+
+// TestDecodeVoiceWithoutASRKeepsPlaceholder 守「没有转写时正文仍有占位」。
+//
+// 语音段 Text 留空（对齐参考实现），但正文标签必须退化成 [语音]，
+// 否则这条消息在模型眼里就是「空消息」，会被过滤掉。
+func TestDecodeVoiceWithoutASRKeepsPlaceholder(t *testing.T) {
+	payload := `{
+		"id": "msg-voice2",
+		"content": "",
+		"group_openid": "group-abc",
+		"author": {"member_openid": "user-1", "username": "小明"},
+		"attachments": [{
+			"content_type": "voice",
+			"voice_wav_url": "https://grouppro.grouppro.qq.com/v.wav"
+		}]
+	}`
+
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+
+	for _, seg := range got.Message.Segments {
+		if seg.Type == domain.SegmentVoice && seg.Text != "" {
+			t.Errorf("无转写时语音段 Text 应为空串，实际 %q", seg.Text)
+		}
+	}
+	if !strings.Contains(got.Message.PlainText, "[语音]") {
+		t.Errorf("正文 = %q，应含 [语音] 占位（否则整条消息会被当成空消息丢掉）",
+			got.Message.PlainText)
 	}
 }

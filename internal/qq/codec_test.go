@@ -1,6 +1,7 @@
 package qq
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -19,7 +20,7 @@ func TestDecodeGroupAtMessage(t *testing.T) {
 		"timestamp": "2026-10-21T10:00:00Z"
 	}`
 
-	got, err := Decode(GroupAtMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupAtMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -57,7 +58,7 @@ func TestDecodePrivateMessage(t *testing.T) {
 		"timestamp": "2026-10-21T10:00:00Z"
 	}`
 
-	got, err := Decode(C2CMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(C2CMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -86,7 +87,7 @@ func TestDecodeGroupMessageWithoutAt(t *testing.T) {
 		"timestamp": "2026-10-21T10:00:00Z"
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -107,7 +108,7 @@ func TestDecodeGroupMessageWithMention(t *testing.T) {
 		"timestamp": "2026-10-21T10:00:00Z"
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -133,7 +134,7 @@ func TestDecodeMentionToken(t *testing.T) {
 		"timestamp": "2026-10-21T10:00:00Z"
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -174,7 +175,7 @@ func TestDecodeFaceTag(t *testing.T) {
 		"timestamp": "2026-10-21T10:00:00Z"
 	}`
 
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
@@ -190,7 +191,7 @@ func TestDecodeFaceTag(t *testing.T) {
 // TestDecodeMissingID 验证缺 id 报错。
 func TestDecodeMissingID(t *testing.T) {
 	payload := `{"content":"hi","group_openid":"g","author":{"member_openid":"u"}}`
-	if _, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot", "木木"); err == nil {
+	if _, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot", []string{"木木"}); err == nil {
 		t.Error("缺 id 应报错")
 	}
 }
@@ -198,14 +199,17 @@ func TestDecodeMissingID(t *testing.T) {
 // TestDecodeMissingGroup 验证群消息缺 group_openid 报错。
 func TestDecodeMissingGroup(t *testing.T) {
 	payload := `{"id":"m","content":"hi","author":{"member_openid":"u"}}`
-	if _, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot", "木木"); err == nil {
+	if _, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot", []string{"木木"}); err == nil {
 		t.Error("群消息缺 group_openid 应报错")
 	}
 }
 
 // TestSplitOutboundText 验证出站纯文本。
 func TestSplitOutboundText(t *testing.T) {
-	parts := splitOutbound([]domain.Segment{domain.Text("你好")})
+	parts, err := splitOutbound([]domain.Segment{domain.Text("你好")})
+	if err != nil {
+		t.Fatalf("拆分失败: %v", err)
+	}
 	if len(parts) != 1 {
 		t.Fatalf("应为 1 部分，实际 %d", len(parts))
 	}
@@ -225,10 +229,13 @@ func TestSplitOutboundText(t *testing.T) {
 // 实测：纯文本消息里的 <@openid> 显示成代码原文，
 // 只有 markdown 的 <qqbot-at-user id="..." /> 能渲染成真正的 @。
 func TestSplitOutboundAtUsesMarkdown(t *testing.T) {
-	parts := splitOutbound([]domain.Segment{
+	parts, err := splitOutbound([]domain.Segment{
 		domain.Text("你好 "),
 		domain.At("openid-abc", "小明"),
 	})
+	if err != nil {
+		t.Fatalf("拆分失败: %v", err)
+	}
 	if len(parts) != 1 {
 		t.Fatalf("应为 1 部分，实际 %d", len(parts))
 	}
@@ -247,10 +254,13 @@ func TestSplitOutboundAtUsesMarkdown(t *testing.T) {
 
 // TestSplitOutboundNumericAtDegrades 验证纯数字 ID 无法 @，退化为昵称。
 func TestSplitOutboundNumericAtDegrades(t *testing.T) {
-	parts := splitOutbound([]domain.Segment{
+	parts, err := splitOutbound([]domain.Segment{
 		domain.Text("你好 "),
 		domain.At("123456", "小明"),
 	})
+	if err != nil {
+		t.Fatalf("拆分失败: %v", err)
+	}
 	content, _ := parts[0].body["content"].(string)
 	if !strings.Contains(content, "@小明") {
 		t.Errorf("内容 = %q，纯数字 ID 应退化为 @昵称", content)
@@ -265,11 +275,14 @@ func TestSplitOutboundNumericAtDegrades(t *testing.T) {
 // 官方限制：一条消息只能承载一种内容。
 func TestSplitOutboundMixed(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("x", 20))
-	parts := splitOutbound([]domain.Segment{
+	parts, err := splitOutbound([]domain.Segment{
 		domain.Text("看这个"),
 		{Type: domain.SegmentImage, Binary: png},
 		domain.Text("怎么样"),
 	})
+	if err != nil {
+		t.Fatalf("拆分失败: %v", err)
+	}
 
 	if len(parts) != 3 {
 		t.Fatalf("应拆成 3 部分，实际 %d", len(parts))
@@ -284,10 +297,13 @@ func TestSplitOutboundMixed(t *testing.T) {
 
 // TestSplitOutboundReplySkipped 验证 reply 段被跳过。
 func TestSplitOutboundReplySkipped(t *testing.T) {
-	parts := splitOutbound([]domain.Segment{
+	parts, err := splitOutbound([]domain.Segment{
 		domain.Reply("msg-old"),
 		domain.Text("回复内容"),
 	})
+	if err != nil {
+		t.Fatalf("拆分失败: %v", err)
+	}
 	if len(parts) != 1 {
 		t.Fatalf("reply 段应被跳过，实际 %d 部分", len(parts))
 	}
@@ -298,9 +314,96 @@ func TestSplitOutboundReplySkipped(t *testing.T) {
 
 // TestSplitOutboundEmpty 验证空消息。
 func TestSplitOutboundEmpty(t *testing.T) {
-	parts := splitOutbound(nil)
+	parts, err := splitOutbound(nil)
+	if err != nil {
+		t.Fatalf("空消息不该报错: %v", err)
+	}
 	if len(parts) != 0 {
 		t.Errorf("空消息应返回 0 部分，实际 %d", len(parts))
+	}
+}
+
+// TestSplitOutboundUnsupportedSegmentsError 守 §2.13：
+// 不支持的出站段必须报错，不能静默跳过。
+//
+// 参考实现 codec.py:511-512 对不认识的段是 raise：
+//
+//	raise ValueError(f"出站暂不支持 {segment.get('type')} 消息段，...")
+//
+// 图片段缺二进制/格式认不出也是 raise（codec.py:601-609）。
+//
+// 我们原来是 continue，后果是「回复里说要发图，然后什么都没发」，
+// 而调用方拿到的是发送成功 —— 日志里一行异常都没有。
+func TestSplitOutboundUnsupportedSegmentsError(t *testing.T) {
+	cases := []struct {
+		name     string
+		segments []domain.Segment
+		wantWord string
+	}{
+		{
+			name:     "图片段缺二进制",
+			segments: []domain.Segment{{Type: domain.SegmentImage}},
+			wantWord: "缺少二进制数据",
+		},
+		{
+			name: "图片段格式认不出",
+			segments: []domain.Segment{{
+				Type:   domain.SegmentImage,
+				Binary: []byte("这不是任何已知图片格式"),
+			}},
+			wantWord: "不是可识别的图片格式",
+		},
+		{
+			name:     "表情段缺二进制",
+			segments: []domain.Segment{{Type: domain.SegmentEmoji}},
+			wantWord: "emoji",
+		},
+		{
+			name:     "语音段不支持",
+			segments: []domain.Segment{{Type: domain.SegmentVoice}},
+			wantWord: "voice",
+		},
+		{
+			name:     "文件段不支持",
+			segments: []domain.Segment{{Type: domain.SegmentFile}},
+			wantWord: "file",
+		},
+		{
+			name:     "转发段不支持",
+			segments: []domain.Segment{{Type: domain.SegmentForward}},
+			wantWord: "forward",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, err := splitOutbound(tc.segments)
+			if err == nil {
+				t.Fatalf("应报错，实际成功返回 %d 部分", len(parts))
+			}
+			if !strings.Contains(err.Error(), tc.wantWord) {
+				t.Errorf("错误信息 = %q，应包含 %q", err.Error(), tc.wantWord)
+			}
+		})
+	}
+}
+
+// TestSendPropagatesSplitError 守错误一路冒到 Send 的返回值上。
+//
+// 只在 splitOutbound 内报错是不够的：Send 若吞掉它，agent 层
+// 仍然会认为「发送成功」并把这条回复写进库。
+func TestSendPropagatesSplitError(t *testing.T) {
+	sender, cap := newSenderForTest(t)
+
+	_, err := sender.Send(context.Background(), "group", "group-1",
+		[]domain.Segment{domain.Text("正文"), {Type: domain.SegmentVoice}},
+		"", domain.Reference{})
+	if err == nil {
+		t.Fatal("含不支持段的发送应报错")
+	}
+	// 报错发生在拆分阶段，一条请求也不该发出去。
+	if bodies := cap.snapshot(); len(bodies) != 0 {
+		t.Errorf("拆分失败时不该发出任何请求，实际 %d 条", len(bodies))
 	}
 }
 
@@ -460,7 +563,7 @@ func TestDecodeUsesLocalTimeNotPlatformTimestamp(t *testing.T) {
 	}`
 
 	before := time.Now()
-	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", "木木")
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
 	after := time.Now()
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
@@ -476,7 +579,7 @@ func TestDecodeUsesLocalTimeNotPlatformTimestamp(t *testing.T) {
 // decodeRaw 是引用相关测试的公共辅助：把一段 JSON 当成事件 payload 解码。
 func decodeRaw(t *testing.T, eventType, payload, accountID string) *domain.Message {
 	t.Helper()
-	res, err := Decode(eventType, json.RawMessage(payload), accountID, "木木")
+	res, err := Decode(eventType, json.RawMessage(payload), accountID, []string{"木木"})
 	if err != nil {
 		t.Fatalf("Decode 失败: %v", err)
 	}
@@ -678,5 +781,355 @@ func TestMessageSceneExtValue(t *testing.T) {
 	// 键名必须整段匹配，不能是前缀匹配（msg_idx 不该命中 ref_msg_idx 的后缀）。
 	if got := messageSceneExtValue([]string{"ref_msg_idx=X"}, "msg_idx"); got != "" {
 		t.Errorf("不该前缀/后缀误匹配，实际 %q", got)
+	}
+}
+
+// TestQuotedImageSegments 验证从引用预览里收集图片。
+//
+// 对应参考实现 quoted_media.py 的核心行为。用户引用一张图问「这是谁」时，
+// 只有把图真的下载给模型看才答得出来 —— 光有 [图片] 占位是不够的。
+func TestQuotedImageSegments(t *testing.T) {
+	segments := quotedImageSegments(&messagePayload{
+		MsgElements: []json.RawMessage{
+			json.RawMessage(`{
+				"message_type": 103,
+				"content": "",
+				"attachments": [{"content_type": "image/jpeg", "url": "https://x/a.jpg"}]
+			}`),
+		},
+	}, maxQuotedImages)
+
+	if len(segments) != 1 {
+		t.Fatalf("收集到 %d 个图片段, 期望 1", len(segments))
+	}
+	if segments[0].Type != domain.SegmentImage {
+		t.Errorf("段类型 = %q, 期望 image", segments[0].Type)
+	}
+	if segments[0].URL != "https://x/a.jpg" {
+		t.Errorf("URL = %q", segments[0].URL)
+	}
+}
+
+// TestQuotedImageSkipsForwardRecord 验证 102（合并转发的聊天记录）不展开。
+//
+// 这条防的是一次入站把几十条历史消息的附件全拉下来。
+// 参考实现 quoted_media.py:32 明确 `if kind == "102": continue`。
+func TestQuotedImageSkipsForwardRecord(t *testing.T) {
+	segments := quotedImageSegments(&messagePayload{
+		MsgElements: []json.RawMessage{
+			json.RawMessage(`{
+				"message_type": 102,
+				"attachments": [{"content_type": "image/jpeg", "url": "https://x/forward.jpg"}],
+				"msg_elements": [{
+					"message_type": 103,
+					"attachments": [{"content_type": "image/jpeg", "url": "https://x/nested.jpg"}]
+				}]
+			}`),
+		},
+	}, maxQuotedImages)
+
+	if len(segments) != 0 {
+		t.Fatalf("合并转发不该展开，却收集到 %d 个：%+v", len(segments), segments)
+	}
+}
+
+// TestQuotedImageOnlyInsideQuote 验证只认 103 及其子孙。
+//
+// 普通元素（非引用）带图时不该被抓 —— 那些图本来就是当前消息自己的，
+// 已经由 buildAttachmentSegments 处理过，重复收集会让模型看到两张一样的图。
+func TestQuotedImageOnlyInsideQuote(t *testing.T) {
+	segments := quotedImageSegments(&messagePayload{
+		MessageType: json.RawMessage(`0`),
+		MsgElements: []json.RawMessage{
+			json.RawMessage(`{
+				"message_type": 0,
+				"attachments": [{"content_type": "image/jpeg", "url": "https://x/own.jpg"}]
+			}`),
+		},
+	}, maxQuotedImages)
+
+	if len(segments) != 0 {
+		t.Fatalf("非引用元素的图不该被收集，却收到 %d 个：%+v", len(segments), segments)
+	}
+}
+
+// TestQuotedImageDeduplicatesByURL 验证同一 URL 只收一次。
+func TestQuotedImageDeduplicatesByURL(t *testing.T) {
+	same := `{"content_type": "image/jpeg", "url": "https://x/same.jpg"}`
+	segments := quotedImageSegments(&messagePayload{
+		MsgElements: []json.RawMessage{
+			json.RawMessage(`{"message_type": 103, "attachments": [` + same + `,` + same + `]}`),
+		},
+	}, maxQuotedImages)
+
+	if len(segments) != 1 {
+		t.Fatalf("同一 URL 应去重成 1 个，实际 %d 个", len(segments))
+	}
+}
+
+// TestQuotedImageRespectsLimit 验证图片数量上限。
+func TestQuotedImageRespectsLimit(t *testing.T) {
+	var atts []string
+	for i := 0; i < 10; i++ {
+		atts = append(atts, `{"content_type": "image/jpeg", "url": "https://x/`+string(rune('a'+i))+`.jpg"}`)
+	}
+	payload := `{"message_type": 103, "attachments": [` + strings.Join(atts, ",") + `]}`
+
+	segments := quotedImageSegments(&messagePayload{
+		MsgElements: []json.RawMessage{json.RawMessage(payload)},
+	}, maxQuotedImages)
+
+	if len(segments) > maxQuotedImages {
+		t.Fatalf("收集了 %d 个，超过上限 %d", len(segments), maxQuotedImages)
+	}
+	if len(segments) != maxQuotedImages {
+		t.Errorf("收集了 %d 个，期望正好 %d", len(segments), maxQuotedImages)
+	}
+}
+
+// TestQuotedImageSkipsNonImage 验证只收图片，语音/文件不收。
+func TestQuotedImageSkipsNonImage(t *testing.T) {
+	segments := quotedImageSegments(&messagePayload{
+		MsgElements: []json.RawMessage{
+			json.RawMessage(`{
+				"message_type": 103,
+				"attachments": [
+					{"content_type": "voice", "voice_wav_url": "https://x/v.wav"},
+					{"content_type": "file", "filename": "a.pdf", "url": "https://x/a.pdf"},
+					{"content_type": "image/png", "url": "https://x/ok.png"}
+				]
+			}`),
+		},
+	}, maxQuotedImages)
+
+	if len(segments) != 1 {
+		t.Fatalf("只该收到 1 张图，实际 %d 个：%+v", len(segments), segments)
+	}
+	if segments[0].URL != "https://x/ok.png" {
+		t.Errorf("URL = %q", segments[0].URL)
+	}
+}
+
+// TestQuotedImagesDoNotPollutePlainText 守「引用图不进正文」。
+//
+// 我们第一版把引用图片段 append 进 msg.Segments，结果 BuildPlainText
+// 把它们渲染成占位，正文变成：
+//
+//	"这个图好看 [以下图片来自引用消息] [图片] [引用图片结束]"
+//
+// 后果不只是难看：模型会把「引用消息里的图」当成「当前消息里的图」，
+// 下游多模态判定也会误判当前消息带图。
+func TestQuotedImagesDoNotPollutePlainText(t *testing.T) {
+	payload := `{
+		"id": "ROBOT1.0_q",
+		"content": "这个图好看",
+		"group_openid": "G1",
+		"author": {"id": "U1", "username": "犭者"},
+		"message_scene": {"ext": ["ref_msg_idx=REFIDX_img", "msg_idx=REFIDX_self"]},
+		"message_type": 103,
+		"msg_elements": [{
+			"content": "", "message_type": 103, "msg_idx": "REFIDX_img",
+			"attachments": [{"content_type": "image/jpeg", "url": "https://grouppro.grouppro.qq.com/a.jpg"}]
+		}],
+		"parallel_message": {"msg_nodes": [{"content": "[图片]", "message_type": 7}]}
+	}`
+
+	raw := json.RawMessage(payload)
+	result, err := Decode(GroupMessageEvent, raw, "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+
+	if result.Message.PlainText != "这个图好看" {
+		t.Errorf("正文被引用图污染了：%q", result.Message.PlainText)
+	}
+	// 但引用图要收集到，供上层下载。
+	if len(result.QuotedImages) != 1 {
+		t.Fatalf("应收集到 1 张引用图，实际 %d 张", len(result.QuotedImages))
+	}
+	if result.QuotedImages[0].URL != "https://grouppro.grouppro.qq.com/a.jpg" {
+		t.Errorf("引用图 URL = %q", result.QuotedImages[0].URL)
+	}
+}
+
+// TestDecodeGroupMemberNickname 守「群名片终于有值了」。
+//
+// 1.4.6 之前 QQ 官方不下发群内昵称，AGENTS 第 8 条因此写着
+// 「user_cardname 恒为空，group_card 属性会缺失」—— 现在已经不成立。
+// 参考实现 codec.py:133-135 在群聊时读 author.member_nickname。
+//
+// 为什么重要：群里大家改群名片很常见，用全局昵称称呼人会显得格格不入。
+// 这个字段曾经在 internal/qq 里零赋值（全仓 grep 只命中 domain/store/web），
+// 也就是说渲染侧早就写好了 group_card，但永远拿不到数据。
+func TestDecodeGroupMemberNickname(t *testing.T) {
+	payload := `{
+		"id": "m-card",
+		"content": "在吗",
+		"group_openid": "G1",
+		"author": {
+			"member_openid": "U1",
+			"username": "小明",
+			"member_nickname": "被窝里的土豆"
+		}
+	}`
+
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+
+	if got.Message.UserCardName != "被窝里的土豆" {
+		t.Errorf("UserCardName = %q, 期望「被窝里的土豆」（群名片）",
+			got.Message.UserCardName)
+	}
+	// UserName 仍是全局昵称，两者不能混。
+	if got.Message.UserName != "小明" {
+		t.Errorf("UserName = %q, 期望「小明」（全局昵称不该被群名片覆盖）",
+			got.Message.UserName)
+	}
+}
+
+// TestDecodePrivateHasNoCardName 守「私聊不写群名片」。
+//
+// 对齐参考实现：只在 is_group 时取 member_nickname。
+// 私聊硬塞会让 Planner 消息里出现语义错误的 group_card 属性。
+func TestDecodePrivateHasNoCardName(t *testing.T) {
+	payload := `{
+		"id": "m-card-p",
+		"content": "在吗",
+		"author": {
+			"user_openid": "U1",
+			"username": "小明",
+			"member_nickname": "不该出现在私聊"
+		}
+	}`
+
+	got, err := Decode(C2CMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+
+	if got.Message.UserCardName != "" {
+		t.Errorf("私聊不该有群名片，实际 = %q", got.Message.UserCardName)
+	}
+}
+
+// TestDecodeGroupWithoutCardName 守「没有 member_nickname 时留空」。
+//
+// 不能退回到全局昵称：那样渲染侧会输出 group_card="小明"，
+// 而它和 user="小明" 重复，模型会以为是两个人。
+func TestDecodeGroupWithoutCardName(t *testing.T) {
+	payload := `{
+		"id": "m-card2",
+		"content": "在吗",
+		"group_openid": "G1",
+		"author": {"member_openid": "U1", "username": "小明"}
+	}`
+
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+
+	if got.Message.UserCardName != "" {
+		t.Errorf("没有 member_nickname 时应留空，实际 = %q", got.Message.UserCardName)
+	}
+}
+
+// TestDecodeMentionByAlias 守「别名参与提及判定」。
+//
+// 参考实现 scenes/mentions.py:26 是 `keywords = [nickname] + alias_names`。
+// 只比 nickname 的后果很隐蔽：配置里 bot.alias_names 能填、界面上能改、
+// cfgaudit 也查不出问题（字段确实被读了），但别人用小名叫机器人时
+// 它完全没反应 —— 属于「代码看起来完整，只是永远用不上」那一类。
+func TestDecodeMentionByAlias(t *testing.T) {
+	payload := `{
+		"id": "m-alias",
+		"content": "小木你在干嘛",
+		"group_openid": "G1",
+		"author": {"member_openid": "U1", "username": "小明"}
+	}`
+
+	// 只有别名命中，主名字「木木」不在文本里。
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木", "小木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if !got.Message.IsMentioned {
+		t.Errorf("文本含别名「小木」时应判定为提及")
+	}
+
+	// 对照组：不给别名时不能命中，证明判定真的读了别名列表。
+	plain, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if plain.Message.IsMentioned {
+		t.Errorf("没配别名时不该凭空命中：IsMentioned 实际 = true")
+	}
+}
+
+// TestDecodeMentionMatchesPrimaryName 守主名字仍然有效（别改坏了）。
+func TestDecodeMentionMatchesPrimaryName(t *testing.T) {
+	payload := `{
+		"id": "m-name",
+		"content": "木木在吗",
+		"group_openid": "G1",
+		"author": {"member_openid": "U1", "username": "小明"}
+	}`
+
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木", "小木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if !got.Message.IsMentioned {
+		t.Errorf("文本含主名字时应判定为提及")
+	}
+}
+
+// TestDecodeMarksOtherBot 守「别的机器人消息要标记出来」。
+//
+// 1.4.6 起事件里下发 author.bot。不过滤的后果不是「偶尔多回一句」，
+// 而是两个机器人互相回下去 —— 双方都看见对方的消息、都判断该回、
+// 都不知道对方是机器人。
+func TestDecodeMarksOtherBot(t *testing.T) {
+	payload := `{
+		"id": "m-bot",
+		"content": "我是另一个机器人",
+		"group_openid": "G1",
+		"author": {"member_openid": "B2", "username": "别的机器人", "bot": true}
+	}`
+
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if !got.Message.IsBot {
+		t.Error("author.bot=true 的消息应标记 IsBot")
+	}
+	// 它不是自己。
+	if got.Message.IsSelf {
+		t.Error("别的机器人不该被标成 IsSelf")
+	}
+}
+
+// TestDecodeHumanNotMarkedAsBot 守「真人不被误标」。
+//
+// 字段缺失时留 false：宁可与别的机器人对话，
+// 也不要因为字段缺失把真人当机器人过滤掉。
+func TestDecodeHumanNotMarkedAsBot(t *testing.T) {
+	payload := `{
+		"id": "m-human",
+		"content": "我是真人",
+		"group_openid": "G1",
+		"author": {"member_openid": "U1", "username": "小明"}
+	}`
+
+	got, err := Decode(GroupMessageEvent, json.RawMessage(payload), "bot-openid", []string{"木木"})
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if got.Message.IsBot {
+		t.Error("没有 author.bot 时不该标记 IsBot")
 	}
 }
