@@ -10,8 +10,14 @@ import (
 //
 // 背景：不少模型在工具调用里返回的 arguments 不是严格 JSON ——
 // 常见情况包括尾逗号、单引号、被包成字符串、带 markdown 代码块、前后有解释文字。
-// MaiBot 的 ToolArgumentParseMode 提供了 strict / repair / double_decode 三种策略，
-// 这里默认走 repair（先试严格解析，失败再修），因为实际效果最稳。
+// MaiBot 的 ToolArgumentParseMode 提供了 strict / repair / double_decode 三种策略
+// （model_configs.py:28-34），这里默认走 repair（先试严格解析，失败再修），
+// 因为实际效果最稳。
+//
+// 与参考的一处刻意差异：修复彻底失败时我们**保留原始串**并不再谎报成功。
+// 参考在 openai_client.py:710-717 把原始参数写进异常信息；
+// 我们以前（repair.go:77）直接返回 "{}" 把原串丢掉，于是工具报
+// 「缺少 msg_id」时完全无从排查（报告 §2.4c）。
 
 var (
 	// 匹配 ```json ... ``` 或 ``` ... ```
@@ -32,12 +38,21 @@ var (
 //  5. 给键名加引号后重试
 //  6. 截取首个 { 到末个 } 之间的部分重试
 //  7. 全部失败则返回 "{}"，让工具走默认值
-//
-// 注意：不吞错误。调用方可以通过 ValidateArguments 判断返回值是否可信。
 func RepairArguments(raw string) string {
+	out, _ := RepairArgumentsDetailed(raw)
+	return out
+}
+
+// RepairArgumentsDetailed 与 RepairArguments 相同，但同时报告是否修复成功。
+//
+// ok=false 表示「参数无法解析成 JSON 对象」，此时返回的 "{}" 只是给工具
+// 一个可用的空参数；调用方应当把原始串与失败原因记下来
+// （ToolCallFunction.RawArguments / ParseError），好让工具报错时能回溯。
+func RepairArgumentsDetailed(raw string) (args string, ok bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "{}"
+		// 空参数是合法形态（无参工具），不算修复失败。
+		return "{}", true
 	}
 
 	// 去掉代码围栏。
@@ -47,42 +62,36 @@ func RepairArguments(raw string) string {
 
 	// 已经是合法 JSON 就直接压缩返回。
 	if compact, ok := compactJSON(s); ok {
-		return compact
+		return compact, true
 	}
 
 	// 去尾逗号。
 	if fixed, ok := compactJSON(trailingCommaPattern.ReplaceAllString(s, "$1")); ok {
-		return fixed
+		return fixed, true
 	}
 
 	// 给裸键名补引号。
 	quoted := unquotedKeyPattern.ReplaceAllString(s, `$1"$2":`)
 	if fixed, ok := compactJSON(quoted); ok {
-		return fixed
+		return fixed, true
 	}
 
 	// 截取对象部分，去掉前后的解释性文字。
 	if obj := extractJSONObject(s); obj != "" {
 		if compact, ok := compactJSON(obj); ok {
-			return compact
+			return compact, true
 		}
 		if fixed, ok := compactJSON(trailingCommaPattern.ReplaceAllString(obj, "$1")); ok {
-			return fixed
+			return fixed, true
 		}
 	}
 
 	// 单引号包裹的整体是 JSON 字符串，尝试再解一层。
 	if unquoted, ok := unwrapJSONString(s); ok {
-		return RepairArguments(unquoted)
+		return RepairArgumentsDetailed(unquoted)
 	}
 
-	return "{}"
-}
-
-// ValidateArguments 判断参数是否为合法 JSON 对象。
-func ValidateArguments(raw string) bool {
-	var v map[string]any
-	return json.Unmarshal([]byte(raw), &v) == nil
+	return "{}", false
 }
 
 func compactJSON(s string) (string, bool) {

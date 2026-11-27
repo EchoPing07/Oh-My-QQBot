@@ -89,6 +89,9 @@ func TestRepairArgumentsDoubleEncoded(t *testing.T) {
 }
 
 // TestRepairArgumentsHopeless 验证完全无法修复时返回空对象。
+//
+// 注意：返回值只是「给工具一个可用的空参数」，已经不是成功信号了 ——
+// 是否修好要看 RepairArgumentsDetailed 的 ok。
 func TestRepairArgumentsHopeless(t *testing.T) {
 	cases := []string{
 		"这不是 JSON",
@@ -101,50 +104,35 @@ func TestRepairArgumentsHopeless(t *testing.T) {
 		if got != "{}" {
 			t.Errorf("RepairArguments(%q) = %q，期望 {}", c, got)
 		}
+		// 同一批输入在 Detailed 版本里必须 ok=false：
+		// 调用方靠它决定「记下原始串 + 失败原因」（报告 §2.4c）。
+		if _, ok := RepairArgumentsDetailed(c); ok {
+			t.Errorf("RepairArgumentsDetailed(%q) 不应报成功", c)
+		}
 	}
 }
 
-// TestValidateArguments 验证参数校验。
-func TestValidateArguments(t *testing.T) {
-	if !ValidateArguments(`{"a":1}`) {
-		t.Error("合法对象应通过校验")
+// TestRepairArgumentsDetailedReportsSuccess 守 Detailed 版本的 ok 语义。
+func TestRepairArgumentsDetailedReportsSuccess(t *testing.T) {
+	cases := []struct {
+		in string
+		ok bool
+	}{
+		{`{"a":1}`, true},
+		{`{"a":1,}`, true},
+		{"```json\n{\"a\":1}\n```", true},
+		{`好的，参数是 {"a":1} 就这样`, true},
+		{`"{\"a\":1}"`, true},
+		// 空串是「无参工具」的合法形态，不算修复失败。
+		{"", true},
+		{"  ", true},
+		{"这不是 JSON", false},
 	}
-	if ValidateArguments(`not json`) {
-		t.Error("非法内容不应通过校验")
-	}
-	if ValidateArguments(`123`) {
-		t.Error("标量不应通过校验")
-	}
-}
-
-// TestEstimateTokens 验证 token 估算不失控。
-func TestEstimateTokens(t *testing.T) {
-	// 中文按 1 字 1 token，加 10% 余量。
-	cn := EstimateTokens("你好世界")
-	if cn < 4 || cn > 8 {
-		t.Errorf("4 个中文字符估算 %d，期望 4~8", cn)
-	}
-
-	// 英文按 4 字符 1 token。
-	en := EstimateTokens("hello world")
-	if en < 2 || en > 6 {
-		t.Errorf("11 个英文字符估算 %d，期望 2~6", en)
-	}
-
-	if EstimateTokens("") != 0 {
-		t.Error("空串应为 0")
-	}
-}
-
-// TestEstimateMessageTokens 验证消息列表估算。
-func TestEstimateMessageTokens(t *testing.T) {
-	msgs := []Message{
-		{Role: RoleSystem, Content: "你是一个助手"},
-		{Role: RoleUser, Content: "你好"},
-	}
-	got := EstimateMessageTokens(msgs)
-	if got <= 0 {
-		t.Errorf("估算 = %d，应大于 0", got)
+	for _, c := range cases {
+		_, ok := RepairArgumentsDetailed(c.in)
+		if ok != c.ok {
+			t.Errorf("RepairArgumentsDetailed(%q) ok = %v，期望 %v", c.in, ok, c.ok)
+		}
 	}
 }
 

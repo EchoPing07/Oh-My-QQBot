@@ -180,8 +180,8 @@ func TestMinPositive(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := minPositive(c.a, c.b); got != c.want {
-				t.Errorf("minPositive(%v, %v) = %v，期望 %v", c.a, c.b, got, c.want)
+			if got := config.MinPositive(c.a, c.b); got != c.want {
+				t.Errorf("MinPositive(%v, %v) = %v，期望 %v", c.a, c.b, got, c.want)
 			}
 		})
 	}

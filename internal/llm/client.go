@@ -59,26 +59,17 @@ func (c *Client) emit(task string, resp *Response, err error) {
 // 与 MaiBot 的行为对齐：
 //   - 按 SelectionStrategy 选模型（balance / random / sequential）
 //   - 失败的模型在本轮内不再重试，直接切下一个
-//   - 每个模型最多尝试 provider.MaxRetry 次
+//   - 每个模型最多尝试 provider.MaxRetry 次，但硬错误（4xx）只试一次
 //   - 任务硬超时到点取消并切模型
 func (c *Client) Generate(ctx context.Context, task config.TaskName, req *Request) (*Response, error) {
-	return c.generate(ctx, task, req, nil)
-}
-
-// GenerateStream 是流式版本。
-func (c *Client) GenerateStream(ctx context.Context, task config.TaskName, req *Request, fn func(Delta)) (*Response, error) {
-	return c.generate(ctx, task, req, fn)
-}
-
-func (c *Client) generate(ctx context.Context, task config.TaskName, req *Request, fn func(Delta)) (*Response, error) {
-	models := c.cfg.Get().ResolveModels(task)
+	models := TaskModels(c.cfg.Get(), task)
 	if len(models) == 0 {
 		err := fmt.Errorf("%w: 任务 %s", ErrNoModel, task)
 		c.emit(string(task), nil, err)
 		return nil, err
 	}
 
-	taskCfg := c.cfg.Get().Task(task)
+	taskCfg := TaskConfigFor(c.cfg.Get(), task)
 	order := c.orderModels(models, taskCfg.SelectionStrategy)
 
 	// 任务硬超时。0 表示不限，交给 provider 的 timeout 管。
@@ -101,7 +92,7 @@ func (c *Client) generate(ctx context.Context, task config.TaskName, req *Reques
 			continue
 		}
 
-		resp, err := c.tryModel(ctx, task, taskCfg, model, provider, req, fn, hardTimeout)
+		resp, err := c.tryModel(ctx, task, taskCfg, model, provider, req, hardTimeout)
 		if err == nil {
 			c.emit(string(task), resp, nil)
 			return resp, nil
@@ -110,7 +101,7 @@ func (c *Client) generate(ctx context.Context, task config.TaskName, req *Reques
 
 		// 上下文取消（含打断）直接返回，不切换模型。
 		if ctx.Err() != nil {
-			c.emit(string(task), nil, err)
+			c.emitFailed(string(task), req, err)
 			return nil, err
 		}
 		c.log.Warn("模型调用失败，尝试下一个", "task", task, "model", modelName, "err", err)
@@ -119,8 +110,25 @@ func (c *Client) generate(ctx context.Context, task config.TaskName, req *Reques
 	if lastErr == nil {
 		lastErr = ErrNoModel
 	}
-	c.emit(string(task), nil, lastErr)
+	c.emitFailed(string(task), req, lastErr)
 	return nil, lastErr
+}
+
+// emitFailed 在失败时也触发一次回调，但带一个 Failed=true 的空响应。
+//
+// 为什么要这么绕：以前失败时 resp 恒为 nil，而下游（app/usage.go:26-29）
+// 里「resp == nil 直接 return」意味着**失败的调用根本没进用量表**。
+// 后果是「模型全挂」时用量页显示 0 次调用，与日志完全相反
+// （参考 model_task_usage_service.py:24-82 是成功失败同口径）。
+//
+// 这里不改成给 Handler 换签名，是因为 OnComplete 是装配层的既有契约，
+// 换签名会波及 app 与测试；加一个 Failed 标记改动面最小。
+func (c *Client) emitFailed(task string, req *Request, err error) {
+	sessionID := ""
+	if req != nil {
+		sessionID = req.SessionID
+	}
+	c.emit(task, &Response{Failed: true, SessionID: sessionID}, err)
 }
 
 // tryModel 在单个模型上带重试地执行请求。
@@ -131,7 +139,6 @@ func (c *Client) tryModel(
 	model *config.ModelConfig,
 	provider *config.ProviderConfig,
 	req *Request,
-	fn func(Delta),
 	hardTimeout time.Duration,
 ) (*Response, error) {
 	attempts := provider.Retry()
@@ -157,7 +164,7 @@ func (c *Client) tryModel(
 		var (
 			ctxWithDeadline context.Context
 			cancel          context.CancelFunc
-			timeout         = minPositive(hardTimeout, provider.TimeoutDuration())
+			timeout         = config.MinPositive(hardTimeout, provider.TimeoutDuration())
 		)
 		if timeout > 0 {
 			ctxWithDeadline, cancel = context.WithTimeout(ctx, timeout)
@@ -169,7 +176,7 @@ func (c *Client) tryModel(
 		// 把任务级配置合到请求上，模型级配置优先。
 		merged := c.mergeRequest(req, taskCfg, model)
 
-		resp, err := c.doOpenAI(ctxWithDeadline, provider, merged, fn)
+		resp, err := c.doOpenAI(ctxWithDeadline, provider, merged)
 
 		// 必须在 cancel 之前读超时状态，否则永远是 Canceled。
 		timedOut := ctxWithDeadline.Err() == context.DeadlineExceeded
@@ -190,7 +197,25 @@ func (c *Client) tryModel(
 			// 拼出来是「请求超时: 请求被中断」，两层意思互相抵消，
 			// 排查的人会以为是自己主动打断的。真正的原因只有一个：到点了。
 			lastErr = fmt.Errorf("%w（超过 %v）", ErrTimeout, timeout)
+			// 超时不重试：继续试只会把最坏耗时放大到 hard×max_retry
+			// （报告 §1.5 #42 的语义差异就出在这里）。
+			return nil, lastErr
 		}
+
+		// 错误分类：只有可重试的失败才继续下一次尝试，
+		// 4xx 这类硬错误立刻退出让 Generate 切下一个模型。
+		//
+		// 参考 utils_model.py:1201-1253：RespNotOkException 里只有
+		// 429 与 >=500 重试，其余 4xx 直接抛 ModelAttemptFailed。
+		// 我们以前对任何错误都重试满 max_retry —— 配错 key 的服务商
+		// 会被白打 N 次、白计费 N 次（报告 §2.1）。
+		if !classifyError(err, statusCodeOf(err)) {
+			c.log.Warn("不可重试的错误，直接切换模型",
+				"task", task, "model", model.Name, "err", err)
+			return nil, err
+		}
+		c.log.Warn("可重试的错误，稍后重试",
+			"task", task, "model", model.Name, "attempt", i+1, "of", attempts, "err", err)
 	}
 	return nil, lastErr
 }
@@ -202,6 +227,31 @@ func (c *Client) mergeRequest(req *Request, taskCfg config.TaskModelConfig, mode
 	// 模型标识符由配置决定，调用方不需要知道。
 	if model.ModelIdentifier != "" {
 		out.Model = model.ModelIdentifier
+	}
+
+	// 温度是否随请求发送：模型级 send_temperature > 默认发送。
+	//
+	// 有些推理模型（o1 系列、部分中转端点）收到 temperature 直接 400，
+	// 而它们本来也不允许调温度 —— 这就是这条开关的用途。
+	// 调用方显式设了就以调用方为准。
+	if out.SendTemperature == nil {
+		enabled := true
+		if model.SendTemperature != nil {
+			enabled = *model.SendTemperature
+		}
+		out.SendTemperature = &enabled
+	}
+
+	// 推理解析模式：调用方 > 模型级配置 > auto。
+	//
+	// 放在模型级而不是服务商级：同一个服务商下常常既有原生返回
+	// reasoning_content 的模型，也有只能从正文里剥 think 标签的模型。
+	if out.ReasoningParseMode == "" {
+		if model.ReasoningParseMode != "" {
+			out.ReasoningParseMode = model.ReasoningParseMode
+		} else {
+			out.ReasoningParseMode = ReasoningParseAuto
+		}
 	}
 
 	// 温度：模型级 > 任务级。
@@ -266,19 +316,5 @@ func stableSortBy(s []string, less func(a, b string) bool) {
 		for j := i; j > 0 && less(s[j], s[j-1]); j-- {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
-	}
-}
-
-// minPositive 返回两个时长里较小且为正的那个，都为 0 时返回 0。
-func minPositive(a, b time.Duration) time.Duration {
-	switch {
-	case a <= 0:
-		return b
-	case b <= 0:
-		return a
-	case a < b:
-		return a
-	default:
-		return b
 	}
 }

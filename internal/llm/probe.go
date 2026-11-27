@@ -137,7 +137,7 @@ func (c *Client) ProbeModel(ctx context.Context, modelName string, timeout time.
 		Messages: []Message{{Role: "user", Content: "回复「ok」两个字，不要别的内容。"}},
 	}
 	// 走与 generate→tryModel 相同的合并逻辑。
-	merged := c.mergeRequest(req, c.cfg.Get().Task(config.TaskUtils), model)
+	merged := c.mergeRequest(req, TaskConfigFor(c.cfg.Get(), config.TaskUtils), model)
 
 	// 强制流式的模型必须走流式请求。
 	//
@@ -173,7 +173,7 @@ func (c *Client) ProbeModel(ctx context.Context, modelName string, timeout time.
 	return res
 }
 
-// probeOnce 发一次非流式请求，返回正文与 HTTP 状态码。
+// probeOnce 发一次请求（流式或非流式），返回正文与 HTTP 状态码。
 //
 // 与 doOpenAI 的区别：不吞状态码。doOpenAI 把非 2xx 折成一个 error
 // 字符串，而这里要把状态码单独拿出来判断（401 与 404 的排查建议完全不同）。
@@ -185,20 +185,16 @@ func (c *Client) probeOnce(
 		return nil, 0, err
 	}
 
-	endpoint := strings.TrimRight(provider.BaseURL, "/") + "/chat/completions"
-	if q := buildQuery(provider.DefaultQuery); q != "" {
-		endpoint += "?" + q
+	endpoint, err := endpointWithQuery(ChatCompletionsEndpoint(provider.BaseURL), provider.DefaultQuery, req.ExtraQuery)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(body)))
 	if err != nil {
 		return nil, 0, fmt.Errorf("构造请求: %w", err)
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	applyAuth(httpReq, provider)
-	for k, v := range provider.DefaultHeaders {
-		httpReq.Header.Set(k, v)
-	}
+	applyRequestHeaders(httpReq, provider, req)
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
@@ -206,15 +202,29 @@ func (c *Client) probeOnce(
 	}
 	defer resp.Body.Close()
 
+	// 状态码必须在解析之前判。
+	//
+	// 这条判定以前只存在于非流式分支：流式分支直接 readStream 并
+	// `return out, resp.StatusCode, nil` —— 而 401 的 JSON body 不以
+	// `data:` 开头，readStream 会把每一行都跳过、正常返回，
+	// 于是 ProbeModel 判 err == nil → OK = true。
+	// 现象是「force_stream 的模型配错 key，界面显示绿灯」（报告 §2.3）。
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, resp.StatusCode, &StatusError{
+			StatusCode: resp.StatusCode,
+			Body:       summarizeBody(raw),
+		}
+	}
+
 	// 流式响应是 SSE，不能当成一个 JSON 读。
 	//
 	// 这条分支以前不存在：探活永远发非流式请求，所以 force_stream
 	// 的模型在测试里必然被拒，而真实调用（GenerateStream）是好的。
 	if stream {
-		out, err := c.readStream(resp.Body, func(Delta) {}, time.Now())
+		out, err := c.readStream(resp.Body, time.Now(), req)
 		if err != nil {
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			return nil, resp.StatusCode, fmt.Errorf("%w: %s", err, summarizeBody(raw))
+			return nil, resp.StatusCode, err
 		}
 		return out, resp.StatusCode, nil
 	}
@@ -222,10 +232,6 @@ func (c *Client) probeOnce(
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("读取响应: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("%w: %s", ErrNotOK, summarizeBody(raw))
 	}
 
 	var parsed openAIResponse
@@ -238,14 +244,14 @@ func (c *Client) probeOnce(
 
 	choice := parsed.Choices[0]
 	out := &Response{
-		Content:   choice.Message.Content,
-		Reasoning: choice.Message.ReasoningContent,
-		Usage: Usage{
-			PromptTokens:     parsed.Usage.PromptTokens,
-			CompletionTokens: parsed.Usage.CompletionTokens,
-			TotalTokens:      parsed.Usage.TotalTokens,
-		},
+		Content:      choice.Message.Content,
+		Reasoning:    firstNonEmpty(choice.Message.ReasoningContent, choice.Message.Reasoning),
+		FinishReason: choice.FinishReason,
+		Usage:        parsed.Usage.usage(),
 	}
+	// 探活对「空正文」有自己的解释逻辑（见 ProbeModel），
+	// 所以这里不做推理解析与空响应判定 —— 否则推理模型会被
+	// 报成「空响应失败」，而真实调用其实是好的。
 	return out, resp.StatusCode, nil
 }
 
@@ -295,11 +301,11 @@ func clip(raw []byte, n int) string {
 // 与 ProbeResult 的区别：这里不生成内容，只调 GET /models。
 // 好处是「还没配模型」时也能验证地址与密钥 —— 而那正是最容易错的阶段。
 type ProviderProbeResult struct {
-	OK         bool     `json:"ok"`
-	LatencyMS  int64    `json:"latency_ms"`
-	Provider   string   `json:"provider,omitempty"`
-	BaseURL    string   `json:"base_url,omitempty"`
-	HTTPStatus int      `json:"http_status,omitempty"`
+	OK         bool   `json:"ok"`
+	LatencyMS  int64  `json:"latency_ms"`
+	Provider   string `json:"provider,omitempty"`
+	BaseURL    string `json:"base_url,omitempty"`
+	HTTPStatus int    `json:"http_status,omitempty"`
 	// Models 是服务端返回的模型标识符列表（最多 50 个，够看就行）。
 	Models []string `json:"models,omitempty"`
 	Error  string   `json:"error,omitempty"`
@@ -340,9 +346,12 @@ func (c *Client) ProbeProvider(ctx context.Context, providerName string, timeout
 		return res
 	}
 
-	endpoint := strings.TrimRight(provider.BaseURL, "/") + "/models"
-	if q := buildQuery(provider.DefaultQuery); q != "" {
-		endpoint += "?" + q
+	endpoint, err := endpointWithQuery(ModelsEndpoint(provider.BaseURL), provider.DefaultQuery)
+	if err != nil {
+		res.LatencyMS = time.Since(start).Milliseconds()
+		res.Error = "构造请求失败: " + err.Error()
+		res.Hint = "BaseURL 可能不是合法 URL"
+		return res
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -351,7 +360,7 @@ func (c *Client) ProbeProvider(ctx context.Context, providerName string, timeout
 		res.Hint = "BaseURL 可能不是合法 URL"
 		return res
 	}
-	applyAuth(httpReq, provider)
+	config.ApplyAuth(httpReq, provider)
 	for k, v := range provider.DefaultHeaders {
 		httpReq.Header.Set(k, v)
 	}
@@ -458,7 +467,13 @@ func (c *Client) probeEmbedding(
 		return res
 	}
 
-	endpoint := strings.TrimRight(provider.BaseURL, "/") + "/embeddings"
+	endpoint, err := endpointWithQuery(EmbeddingsEndpoint(provider.BaseURL), provider.DefaultQuery)
+	if err != nil {
+		res.LatencyMS = time.Since(start).Milliseconds()
+		res.Error = "构造请求失败: " + err.Error()
+		res.Hint = "BaseURL 可能不是合法 URL"
+		return res
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		res.LatencyMS = time.Since(start).Milliseconds()
@@ -467,7 +482,7 @@ func (c *Client) probeEmbedding(
 		return res
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	applyAuth(httpReq, provider)
+	config.ApplyAuth(httpReq, provider)
 	for k, v := range provider.DefaultHeaders {
 		httpReq.Header.Set(k, v)
 	}

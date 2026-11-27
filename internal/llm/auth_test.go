@@ -37,7 +37,7 @@ func TestApplyAuthHeaderMatchesHelper(t *testing.T) {
 				APIKey:           "sk-xxx",
 			}
 			req, _ := http.NewRequest(http.MethodPost, "http://example.invalid", nil)
-			applyAuth(req, p)
+			config.ApplyAuth(req, p)
 
 			want := config.BuildAuthHeaderValue(tc.prefix, "sk-xxx")
 			if got := req.Header.Get("X-Api-Key"); got != want {
@@ -55,7 +55,7 @@ func TestApplyAuthHeaderMatchesHelper(t *testing.T) {
 func TestApplyAuthBearerDefault(t *testing.T) {
 	p := &config.ProviderConfig{APIKey: "sk-xxx"}
 	req, _ := http.NewRequest(http.MethodPost, "http://example.invalid", nil)
-	applyAuth(req, p)
+	config.ApplyAuth(req, p)
 
 	if got := req.Header.Get("Authorization"); got != "Bearer sk-xxx" {
 		t.Errorf("Authorization = %q，期望 \"Bearer sk-xxx\"", got)
