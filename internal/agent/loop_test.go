@@ -5,14 +5,17 @@ package agent
 // Loop 本身依赖 llm 客户端与 store，端到端由 internal/mock 的跨包场景测试兜；
 // 这里只覆盖它内部那些「错了不报错、只会悄悄改变行为」的纯函数：
 //   - extractReplyText：返回 ok=false 会让 reply 工具成功却不记为已回复
-//   - buildLikelihoodInput：判定用的输入错了，门控就会在错误的时机开口
 //   - State 的 wait 计数：错了会导致「wait 退化成 stop」
+//
+// 这里原本还有 buildLikelihoodInput 的一组测试。那个函数随 1.4.8 删除
+// reply_likelihood.py 一起删了 —— 参考实现不再用 logistic 回归估概率，
+// 改成「每批一次抽签」，概率就是 talk_value 本身。对应测试现在在
+// internal/gate/scheduler_test.go（放行率统计）。
 
 import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
@@ -67,29 +70,6 @@ func TestExtractReplyText(t *testing.T) {
 			}
 			if got != c.want {
 				t.Errorf("text = %q，期望 %q", got, c.want)
-			}
-		})
-	}
-}
-
-// TestFirstNonEmpty 验证取值顺序：返回第一个非空白值，且去除首尾空白。
-func TestFirstNonEmpty(t *testing.T) {
-	cases := []struct {
-		name string
-		in   []string
-		want string
-	}{
-		{"第一个就非空", []string{"a", "b"}, "a"},
-		{"跳过空串", []string{"", "b"}, "b"},
-		{"跳过纯空白", []string{"  \n\t ", "b"}, "b"},
-		{"全部为空", []string{"", "  "}, ""},
-		{"没有参数", nil, ""},
-		{"去除首尾空白", []string{"  a  "}, "a"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := firstNonEmpty(c.in...); got != c.want {
-				t.Errorf("= %q，期望 %q", got, c.want)
 			}
 		})
 	}
@@ -201,8 +181,8 @@ func TestStateConsecutiveWaits(t *testing.T) {
 		t.Errorf("初始应为 0，实际 %d", got)
 	}
 
-	st.IncrWaits()
-	st.IncrWaits()
+	st.consecutiveWaits++
+	st.consecutiveWaits++
 	if got := st.ConsecutiveWaits(); got != 2 {
 		t.Errorf("= %d，期望 2", got)
 	}
@@ -214,7 +194,7 @@ func TestStateConsecutiveWaits(t *testing.T) {
 
 	// ResetForNewTurn 不该清零连续 wait 计数：
 	// 计数是「跨轮」概念，每轮清零等于让上限永远达不到。
-	st.IncrWaits()
+	st.consecutiveWaits++
 	st.ResetForNewTurn()
 	if got := st.ConsecutiveWaits(); got != 1 {
 		t.Errorf("ResetForNewTurn 不该清连续 wait 计数，实际 %d", got)
@@ -238,181 +218,6 @@ func TestMessageIDs(t *testing.T) {
 	}
 	if got[0] != "m1" || got[1] != "m2" || got[2] != "" {
 		t.Errorf("顺序或内容不对：%v", got)
-	}
-}
-
-// TestBuildLikelihoodInput 验证回复概率估算的输入构造。
-//
-// 这些布尔量直接决定门控觉得「该不该开口」。算错了不会报错，
-// 只会让机器人在被 @ 时不爱回、或者在纯表情刷屏时抢话。
-func TestBuildLikelihoodInput(t *testing.T) {
-	now := time.Date(2026, 10, 21, 13, 0, 0, 0, time.UTC)
-
-	cases := []struct {
-		name             string
-		pending, history []*domain.Message
-		botReplies       []BotReply
-	}{
-		// 只占位，具体断言在下面的 t.Run 里分组写，避免一条表太长。
-		{name: "汇总冒烟", pending: []*domain.Message{{PlainText: "在吗？"}}},
-	}
-	for _, c := range cases {
-		in := buildLikelihoodInput(c.pending, c.history, c.botReplies, now)
-		if !in.HasQuestionMark {
-			t.Errorf("%s: 问句应被识别", c.name)
-		}
-	}
-
-	t.Run("被 @ 与提及时标记", func(t *testing.T) {
-		in := buildLikelihoodInput([]*domain.Message{
-			{MessageID: "m1", IsAt: true, PlainText: "木木你好"},
-		}, nil, nil, now)
-		if !in.MentionBot {
-			t.Errorf("IsAt 应置 MentionBot")
-		}
-		if in.PlaceholderOnly {
-			t.Errorf("有正文时不该是纯占位")
-		}
-
-		in = buildLikelihoodInput([]*domain.Message{
-			{MessageID: "m1", IsMentioned: true, PlainText: "木木在吗"},
-		}, nil, nil, now)
-		if !in.MentionBot {
-			t.Errorf("IsMentioned 应置 MentionBot")
-		}
-	})
-
-	t.Run("问号检测中英文都算", func(t *testing.T) {
-		for _, text := range []string{"在吗?", "在吗？"} {
-			in := buildLikelihoodInput([]*domain.Message{{PlainText: text}}, nil, nil, now)
-			if !in.HasQuestionMark {
-				t.Errorf("%q 应被识别为问句", text)
-			}
-		}
-		in := buildLikelihoodInput([]*domain.Message{{PlainText: "我在"}}, nil, nil, now)
-		if in.HasQuestionMark {
-			t.Errorf("无问号时不该置位")
-		}
-	})
-
-	t.Run("纯媒体占位", func(t *testing.T) {
-		// 只有 [图片] 的消息：模型看到的信息量极低，回复价值小。
-		in := buildLikelihoodInput([]*domain.Message{{PlainText: "[图片]"}}, nil, nil, now)
-		if !in.PlaceholderOnly {
-			t.Errorf("[图片] 应算纯占位")
-		}
-		// 图片 + 一句文字就不算纯占位。
-		in = buildLikelihoodInput([]*domain.Message{{PlainText: "[图片] 你看这个"}}, nil, nil, now)
-		if in.PlaceholderOnly {
-			t.Errorf("带正文时不该算纯占位")
-		}
-		// 空批次不该算纯占位（否则门控会以为「全是表情」）。
-		in = buildLikelihoodInput(nil, nil, nil, now)
-		if in.PlaceholderOnly {
-			t.Errorf("空批次不该算纯占位")
-		}
-	})
-
-	t.Run("@ 了别人", func(t *testing.T) {
-		// 没有 at 段但正文里有 @ 符号：算「@ 了别人」。
-		in := buildLikelihoodInput([]*domain.Message{{PlainText: "@张三 你看"}}, nil, nil, now)
-		if !in.AtOther {
-			t.Errorf("正文里的 @ 应置 AtOther")
-		}
-		// 自己就是被 @ 的那个：不算「在跟别人说话」。
-		in = buildLikelihoodInput([]*domain.Message{{IsAt: true, PlainText: "@木木 你看"}}, nil, nil, now)
-		if in.AtOther {
-			t.Errorf("@ 机器人自己时不该置 AtOther")
-		}
-	})
-
-	t.Run("最近活跃度与机器人占比", func(t *testing.T) {
-		history := []*domain.Message{
-			{ReceivedAt: now.Add(-1 * time.Minute)},  // 窗口内
-			{ReceivedAt: now.Add(-4 * time.Minute)},  // 窗口内
-			{ReceivedAt: now.Add(-10 * time.Minute)}, // 窗口外
-		}
-		botReplies := []BotReply{
-			{At: now.Add(-30 * time.Minute)}, // 窗口外
-			{At: now.Add(-2 * time.Minute)},  // 窗口内
-		}
-		// 注意：botReplies 必须按时间升序传（最后一个视为最新）。
-		// runtime 里是 append 进去的，天然有序；乱序传会让「距上次发言」算错。
-
-		in := buildLikelihoodInput(nil, history, botReplies, now)
-		// 窗口内共 3 条（2 条外部 + 1 条自己）。
-		if in.RecentMessageCount != 3 {
-			t.Errorf("最近条数 = %d，期望 3", in.RecentMessageCount)
-		}
-		if diff := in.RecentSelfRatio - 1.0/3.0; diff > 1e-9 || diff < -1e-9 {
-			t.Errorf("机器人占比 = %v，期望 %.4f", in.RecentSelfRatio, 1.0/3.0)
-		}
-		// 距最近一次自己发言 2 分钟 = 120 秒。
-		if diff := in.SecondsSinceBotMessage - 120; diff > 1e-6 || diff < -1e-6 {
-			t.Errorf("距上次发言 = %v 秒，期望 120", in.SecondsSinceBotMessage)
-		}
-
-		// 从未发过言：给 3600 秒兜底，避免 0 被当成「刚说过」。
-		in = buildLikelihoodInput(nil, nil, nil, now)
-		if in.SecondsSinceBotMessage != 3600 {
-			t.Errorf("无历史发言时应兜底 3600 秒，实际 %v", in.SecondsSinceBotMessage)
-		}
-		if in.RecentSelfRatio != 0 || in.RecentMessageCount != 0 {
-			t.Errorf("无历史时活跃度应为 0")
-		}
-	})
-
-	t.Run("待处理条数", func(t *testing.T) {
-		pending := []*domain.Message{{}, {}, {}}
-		in := buildLikelihoodInput(pending, nil, nil, now)
-		if in.PendingCount != len(pending) {
-			t.Errorf("待处理条数 = %d，期望 %d", in.PendingCount, len(pending))
-		}
-	})
-}
-
-// TestBuildGateInput 验证门控输入的透传。
-func TestBuildGateInput(t *testing.T) {
-	now := time.Date(2026, 10, 21, 13, 0, 0, 0, time.UTC)
-	pending := []*domain.Message{
-		{MessageID: "m1", PlainText: "在吗？"},
-		{MessageID: "m2", PlainText: "有事问你"},
-	}
-	history := []*domain.Message{
-		{MessageID: "h1", ReceivedAt: now.Add(-time.Minute)},
-	}
-	botReplies := []BotReply{{At: now.Add(-30 * time.Second)}}
-
-	in := buildGateInput(true, 0.8, pending, history, botReplies, true, now, 42.5, 1000.5)
-
-	if in.PendingCount != 2 {
-		t.Errorf("待处理条数 = %d，期望 2", in.PendingCount)
-	}
-	if len(in.PendingMessageIDs) != 2 || in.PendingMessageIDs[0] != "m1" {
-		t.Errorf("待处理 ID = %v", in.PendingMessageIDs)
-	}
-	if !in.IsGroup {
-		t.Errorf("IsGroup 没透传")
-	}
-	if in.Frequency != 0.8 {
-		t.Errorf("Frequency = %v，期望 0.8", in.Frequency)
-	}
-	if !in.HasForcedTrigger {
-		t.Errorf("HasForcedTrigger 没透传")
-	}
-	if in.AverageInterval != 42.5 || in.LastExternalAt != 1000.5 {
-		t.Errorf("间隔/最后时刻没透传：%v %v", in.AverageInterval, in.LastExternalAt)
-	}
-	// Now 是「距 epoch 的秒数」，不是 Unix 时间戳以外的东西。
-	if diff := in.Now - float64(now.Unix()); diff > 1 || diff < -1 {
-		t.Errorf("Now = %v，期望约 %d", in.Now, now.Unix())
-	}
-	// Likelihood 必须由 pending 派生，而不是留零值。
-	if !in.Likelihood.HasQuestionMark {
-		t.Errorf("问号检测没有透传到 Likelihood")
-	}
-	if in.Likelihood.PendingCount != 2 {
-		t.Errorf("Likelihood.PendingCount = %d，期望 2", in.Likelihood.PendingCount)
 	}
 }
 

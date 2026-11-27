@@ -29,7 +29,7 @@ func TestImagesOfConvertsBMPToJPEG(t *testing.T) {
 		}},
 	}
 
-	got := imagesOf(msg)
+	got := imagesOf(msg, 0)
 	if len(got) != 1 {
 		t.Fatalf("返回 %d 张，期望 1", len(got))
 	}
@@ -68,7 +68,7 @@ func TestImagesOfSkipsWEBP(t *testing.T) {
 		}},
 	}
 
-	got := imagesOf(msg)
+	got := imagesOf(msg, 0)
 	if len(got) != 0 {
 		t.Errorf("WEBP 应被跳过，实际返回 %d 张", len(got))
 	}
@@ -102,7 +102,7 @@ func TestImagesOfWarnsOnSkippedImage(t *testing.T) {
 		{Type: domain.SegmentImage, Binary: testPNG(t)},
 	}}
 
-	got := imagesOf(msg)
+	got := imagesOf(msg, 0)
 	if len(got) != 1 {
 		t.Fatalf("应只保留正常 PNG，实际 %d 张", len(got))
 	}

@@ -20,11 +20,8 @@ func (r *Runtime) recordInboundQuote(msg *domain.Message) {
 	if r.quoteCounter == nil {
 		return
 	}
-	recordQuote(counterOf(r), msg)
+	recordQuote(r.quoteCounter, msg)
 }
-
-// counterOf 只是让上面的空值检查能复用下面的纯函数。
-func counterOf(r *Runtime) *chat.QuoteCounter { return r.quoteCounter }
 
 // recordQuote 把一条消息记进计数器的纯函数版本。
 //

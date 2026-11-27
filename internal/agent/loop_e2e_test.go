@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -93,10 +94,15 @@ func finishOf(step fakePlannerStep) string {
 }
 
 // replyCall 构造一个 reply 工具调用。
+//
+// 参数名用 1.4.8 的 chat_anlyze（1.3.12 的 reply_reference 已被替换）。
+// 注意：llm 层会按 schema 剔除未声明的参数（FilterToolArguments），
+// 用旧参数名会被静默删掉，然后工具只能拿 Reasoning 兜底 ——
+// 那正是这条测试曾经红的原因。
 func replyCall(id, reference string) llm.ToolCall {
 	args, _ := json.Marshal(map[string]string{
-		"msg_id":          "m-1",
-		"reply_reference": reference,
+		"msg_id":      "m-1",
+		"chat_anlyze": reference,
 	})
 	return llm.ToolCall{
 		ID: id, Type: "function",
@@ -114,12 +120,13 @@ func simpleCall(id, name, args string) llm.ToolCall {
 
 // loopFakeRuntime 记录工具对 Runtime 的副作用调用。
 type loopFakeRuntime struct {
-	mu         sync.Mutex
-	replies    []tool.ReplyRequest
-	waits      []float64
-	stops      []string
-	remembered []string
-	replyErr   error
+	mu               sync.Mutex
+	replies          []tool.ReplyRequest
+	waits            []float64
+	stops            []string
+	remembered       []string
+	replyErr         error
+	consecutiveWaits int
 }
 
 func (r *loopFakeRuntime) SessionID() string { return "sess-1" }
@@ -150,6 +157,21 @@ func (r *loopFakeRuntime) Stop(reason string) {
 }
 
 func (r *loopFakeRuntime) Conversation() []llm.Message { return nil }
+
+// ConsecutiveWaits 返回 0：循环层计数由 State 管，这个假实现只满足接口。
+func (r *loopFakeRuntime) ConsecutiveWaits() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.consecutiveWaits
+}
+
+// LookupPersonProfile 让 query_person_profile 也能跑通。
+func (r *loopFakeRuntime) LookupPersonProfile(personID, personName string, limit int) (tool.PersonProfileRef, bool) {
+	if personID == "u-profiled" || personName == "小明" {
+		return tool.PersonProfileRef{UserID: "u-profiled", DisplayName: "小明", ProfileText: "喜欢摄影"}, true
+	}
+	return tool.PersonProfileRef{}, false
+}
 
 func (r *loopFakeRuntime) RememberReply(text string, messageIDs, refIdxs []string) {
 	r.mu.Lock()
@@ -191,13 +213,11 @@ func newLoopForTest(t *testing.T, baseURL string, db *store.DB) (*Loop, *State) 
 	reg := tool.NewRegistry()
 	reg.MustRegister(tool.NewReplyTool(true))
 	reg.MustRegister(tool.NewWaitTool())
-	reg.MustRegister(tool.NewStopTool())
 	reg.MustRegister(tool.NewQueryMemoryTool())
 
 	pb := NewPromptBuilder(config.Wrap(cfg), newTestPromptManager(t))
 	st := &State{
 		registry: reg,
-		avail:    testAvailability(),
 		botName:  "木木",
 	}
 	return NewLoop(config.Wrap(cfg), llm.New(config.Wrap(cfg)), pb, db), st
@@ -276,11 +296,28 @@ func TestRunTurnReply(t *testing.T) {
 	_ = captured
 }
 
-// TestRunTurnStop 验证 stop 工具优先于继续循环。
-func TestRunTurnStop(t *testing.T) {
+// TestRunTurnWaitWithoutSecondsEndsTurn 验证「不带 seconds 的 wait = 结束本轮」。
+//
+// 这个语义以前由独立的 stop 工具承担。参考实现 1.4.4 删掉了整个 stop.py，
+// 把「结束本轮」并进 wait 的 `seconds` 缺省分支（wait.py:resolve_wait_seconds
+// 在 seconds 键不存在时返回 None）。所以这里测的是**合并后**的真实链路：
+//
+//	wait 工具 Execute → Metadata[MetaWaitEndsTurn]="1"
+//	  → Loop 置 st.stopped → 结束原因为 CycleEndWaitEnd
+//
+// 结束原因是 `planner_no_tool_end` 而不是 `tool_stop_after_execution`：
+// 参考实现里 wait 不填 seconds 走 `_end_planner_no_tool_cycle`
+// （reasoning_engine.py:497），与「没调工具」同一个原因。
+// 断言这个字符串而不是只断言「结束了」，是因为它会落进
+// reasoning_records 并在 WebUI 时间线上显示 —— 写错了界面上会
+// 把「wait 结束」说成「stop 工具执行后」。
+//
+// 必须走真实的 WaitTool（而不是伪造一个 stub 返回 Metadata），
+// 否则「工具侧写了标记、Loop 侧读的键名不一致」这种错误测不出来。
+func TestRunTurnWaitWithoutSecondsEndsTurn(t *testing.T) {
 	srv, _ := newFakePlannerServer(t, []fakePlannerStep{{
 		content:   "没什么可说的",
-		toolCalls: []llm.ToolCall{simpleCall("call-1", "stop", "{}")},
+		toolCalls: []llm.ToolCall{simpleCall("call-1", "wait", "{}")},
 	}})
 	l, st := newLoopForTest(t, srv.URL, nil)
 	rt := &loopFakeRuntime{}
@@ -289,14 +326,67 @@ func TestRunTurnStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("不该报错: %v", err)
 	}
-	if res.End.Reason != CycleEndStopTool {
-		t.Errorf("结束原因 = %q，期望 %q", res.End.Reason, CycleEndStopTool)
+	if res.End.Reason != CycleEndWaitEnd {
+		t.Errorf("结束原因 = %q，期望 %q", res.End.Reason, CycleEndWaitEnd)
 	}
-	if len(rt.stops) != 1 {
-		t.Errorf("Stop 应被调用一次，实际 %d 次", len(rt.stops))
+	// 顺带守住「与参考实现一致」这个具体值，不只是内部常量名。
+	if res.End.Reason != "planner_no_tool_end" {
+		t.Errorf("结束原因字符串 = %q，参考实现是 planner_no_tool_end", res.End.Reason)
 	}
 	if !st.stopped {
 		t.Errorf("State.stopped 应被置位")
+	}
+	// 不带 seconds 不能同时算成一次定时等待 ——
+	// 否则「结束本轮」会被记进连续 wait 计数，跑去触发 wait 提醒。
+	if st.ConsecutiveWaits() != 0 {
+		t.Errorf("连续 wait = %d，期望 0（结束本轮不算定时等待）", st.ConsecutiveWaits())
+	}
+	if len(rt.waits) != 0 {
+		t.Errorf("不该设置定时器，实际 waits=%v", rt.waits)
+	}
+}
+
+// TestRunTurnUnknownStopToolIsNotSpecial 守住「stop 不再是特殊工具」。
+//
+// 模型可能凭旧知识硬调 stop。它现在只是「一个不存在的工具」：
+// 执行会失败，本轮按无工具调用处理，绝不能因此结束整轮。
+// 早期 Loop 里有个 `case "stop"` 裸置位分支，会让不存在的工具
+// 依然能结束思考 —— 那条分支已删除，这个测试守着它不许回来。
+func TestRunTurnUnknownStopToolIsNotSpecial(t *testing.T) {
+	// 第二轮必须给一个明确的收束动作：默认 step 是「空正文、无工具调用」，
+	// 而 llm 层会把空响应判成错误（ErrEmptyResponse），
+	// 那样测到的就是「空响应失败」而不是「stop 不是特殊工具」。
+	srv, _ := newFakePlannerServer(t, []fakePlannerStep{
+		{
+			content:   "调个不存在的工具",
+			toolCalls: []llm.ToolCall{simpleCall("call-1", "stop", "{}")},
+		},
+		{
+			content:   "工具失败了，先结束",
+			toolCalls: []llm.ToolCall{simpleCall("call-2", "wait", "{}")},
+		},
+	})
+	l, st := newLoopForTest(t, srv.URL, nil)
+	rt := &loopFakeRuntime{}
+
+	res, err := l.RunTurn(context.Background(), loopTurnInput(), rt, st)
+	if err != nil {
+		t.Fatalf("不该报错: %v", err)
+	}
+	// 不存在的工具只会拿到一条错误回执，本轮继续到第二轮那次显式 wait 才结束。
+	if res.End.Reason == CycleEndStopTool {
+		t.Errorf("结束原因不该是 %q", CycleEndStopTool)
+	}
+	if res.End.Reason != CycleEndWaitEnd {
+		t.Errorf("结束原因 = %q，期望 %q（来自第二轮显式 wait）", res.End.Reason, CycleEndWaitEnd)
+	}
+	if res.Rounds != 2 {
+		t.Errorf("轮次 = %d，期望 2（第一轮不该结束思考）", res.Rounds)
+	}
+	// Runtime.Stop 只该被 wait 调用一次，且原因必须是 wait 的标记 ——
+	// 若 stop 工具仍在被特判，这里会出现 "tool_stop" 之类的第二个原因。
+	if len(rt.stops) != 1 || rt.stops[0] != "tool_wait_without_seconds" {
+		t.Errorf("Stop 调用 = %v，期望只有 wait 那一次", rt.stops)
 	}
 }
 
@@ -386,7 +476,7 @@ func TestRunTurnMaxRounds(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		steps = append(steps, fakePlannerStep{
 			content:   "再查一次",
-			toolCalls: []llm.ToolCall{simpleCall("call-"+itoa(i), "query_memory", `{"query":"x"}`)},
+			toolCalls: []llm.ToolCall{simpleCall("call-"+strconv.Itoa(i), "query_memory", `{"query":"x"}`)},
 		})
 	}
 	srv, _ := newFakePlannerServer(t, steps)
@@ -711,7 +801,7 @@ func TestRunTurnSplitsImageMessages(t *testing.T) {
 
 	reg := tool.NewRegistry()
 	reg.MustRegister(tool.NewReplyTool(true))
-	st := &State{registry: reg, avail: testAvailability(), botName: "木木"}
+	st := &State{registry: reg, botName: "木木"}
 	l := NewLoop(config.Wrap(cfg), llm.New(config.Wrap(cfg)), NewPromptBuilder(config.Wrap(cfg), newTestPromptManager(t)), nil)
 
 	base := time.Date(2026, 10, 21, 13, 0, 0, 0, time.UTC)

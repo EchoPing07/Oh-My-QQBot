@@ -19,13 +19,18 @@ func TestEmojiHintProbability(t *testing.T) {
 	b := NewPromptBuilder(config.Wrap(cfg), pm)
 
 	reg := tool.NewRegistry()
-	reg.MustRegister(tool.NewSendEmojiTool())
-	av := tool.Availability{IsGroup: true, Platform: "qq"}
+	// 注册 reply：它的 schema 带 attach_emoji，emojiHintRule 靠这个判断
+	// 「当前有没有表情包发得出去」。
+	//
+	// 以前这里注册的是 NewSendEmojiTool()。那个工具已按 1.4.8 删除
+	// （表情包能力并入 reply 的 attach_emoji），所以能力探测的锚点
+	// 也跟着换到 reply 上。
+	reg.MustRegister(tool.NewReplyTool(true))
 
 	// 概率 0：永远不出现
 	cfg.Emoji.SendProbability = 0
 	for i := 0; i < 50; i++ {
-		if got := b.emojiHintRule(reg, av); got != "" {
+		if got := b.emojiHintRule(reg); got != "" {
 			t.Fatalf("概率 0 时应始终为空，第 %d 次得到 %q", i, got)
 		}
 	}
@@ -33,7 +38,7 @@ func TestEmojiHintProbability(t *testing.T) {
 	// 概率 1：每次都出现
 	cfg.Emoji.SendProbability = 1
 	for i := 0; i < 20; i++ {
-		if got := b.emojiHintRule(reg, av); got == "" {
+		if got := b.emojiHintRule(reg); got == "" {
 			t.Fatalf("概率 1 时应始终有内容")
 		}
 	}
@@ -43,7 +48,7 @@ func TestEmojiHintProbability(t *testing.T) {
 	hits := 0
 	const n = 400
 	for i := 0; i < n; i++ {
-		if b.emojiHintRule(reg, av) != "" {
+		if b.emojiHintRule(reg) != "" {
 			hits++
 		}
 	}

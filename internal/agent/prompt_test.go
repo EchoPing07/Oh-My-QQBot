@@ -54,12 +54,6 @@ func newTestConfig() *config.Config {
 	return cfg
 }
 
-// testAvailability 是群聊场景的工具可用性。
-func testAvailability() tool.Availability {
-	return tool.Availability{IsGroup: true, Platform: "qq"}
-}
-
-// testPNG 返回一张合法的 1x1 PNG。
 //
 // 不能拿随机字节冒充图片：imagesOf 会先过 imgtx.Normalize，
 // 认不出来的字节会被丢弃 —— 这是刻意的，避免把模型吃不下的格式发出去。
@@ -78,13 +72,11 @@ func testPNG(t *testing.T) []byte {
 func TestBuildSystemPromptMemoryRuleFollowsRegistry(t *testing.T) {
 	cfg := newTestConfig()
 	b := newTestPromptBuilder(t, cfg)
-	av := testAvailability()
-
 	// 没注册：不该出现 query_memory 的规则。
 	empty := tool.NewRegistry()
 	empty.MustRegister(tool.NewWaitTool())
 
-	got, err := b.BuildSystemPrompt(true, av, empty)
+	got, err := b.BuildSystemPrompt(true, empty)
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
 	}
@@ -96,11 +88,14 @@ func TestBuildSystemPromptMemoryRuleFollowsRegistry(t *testing.T) {
 	withMemory := tool.NewRegistry()
 	withMemory.MustRegister(tool.NewQueryMemoryTool())
 
-	got, err = b.BuildSystemPrompt(true, av, withMemory)
+	got, err = b.BuildSystemPrompt(true, withMemory)
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
 	}
-	if !strings.Contains(got, "query_memory()") {
+	// 1.4.8 把记忆规则从「- query_memory()」这种工具清单式写法
+	// 改成了散文式（planner_memory_group.prompt 逐字照抄），
+	// 所以不能再断言出现 `query_memory()` —— 要断言的是它的实际措辞。
+	if !strings.Contains(got, "query_memory") {
 		t.Errorf("注册了 query_memory 却没有说明")
 	}
 	if !strings.Contains(got, "不要把私聊或个人隐私记忆带到群聊里") {
@@ -112,7 +107,7 @@ func TestBuildSystemPromptMemoryRuleFollowsRegistry(t *testing.T) {
 func TestBuildSystemPromptNilRegistry(t *testing.T) {
 	b := newTestPromptBuilder(t, newTestConfig())
 
-	got, err := b.BuildSystemPrompt(false, testAvailability(), nil)
+	got, err := b.BuildSystemPrompt(false, nil)
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
 	}
@@ -131,10 +126,9 @@ func TestBuildSystemPromptNilRegistry(t *testing.T) {
 func TestMemoryRuleForWording(t *testing.T) {
 	reg := tool.NewRegistry()
 	reg.MustRegister(tool.NewQueryMemoryTool())
-	av := testAvailability()
-
-	group := memoryRuleFor(reg, av, true)
-	private := memoryRuleFor(reg, av, false)
+	b := newTestPromptBuilder(t, newTestConfig())
+	group := b.memoryRuleFor(reg, true)
+	private := b.memoryRuleFor(reg, false)
 
 	if group == "" || private == "" {
 		t.Fatalf("注册了工具就该有规则，群聊=%q 私聊=%q", group, private)
@@ -150,10 +144,10 @@ func TestMemoryRuleForWording(t *testing.T) {
 	}
 
 	// 没注册时必须为空串，不能返回一个空标题块。
-	if got := memoryRuleFor(tool.NewRegistry(), av, true); got != "" {
+	if got := b.memoryRuleFor(tool.NewRegistry(), true); got != "" {
 		t.Errorf("未注册时应为空，实际 %q", got)
 	}
-	if got := memoryRuleFor(nil, av, true); got != "" {
+	if got := b.memoryRuleFor(nil, true); got != "" {
 		t.Errorf("registry 为 nil 时应为空，实际 %q", got)
 	}
 }
@@ -247,7 +241,7 @@ func TestBuildPlannerMessagesWithProfiles(t *testing.T) {
 
 	const block = "【人物画像-内部参考】\n小明：\n  测试画像"
 
-	msgs, err := b.BuildPlannerMessagesWithProfiles(true, history, nil, now, testAvailability(), reg, block)
+	msgs, err := b.BuildPlannerMessagesWithProfiles(true, history, nil, now, reg, block)
 	if err != nil {
 		t.Fatalf("组装失败: %v", err)
 	}
@@ -282,7 +276,7 @@ func TestBuildPlannerMessagesWithProfiles(t *testing.T) {
 	}
 
 	// profiles 为空时不该插入额外消息。
-	without, err := b.BuildPlannerMessagesWithProfiles(true, history, nil, now, testAvailability(), reg, "   ")
+	without, err := b.BuildPlannerMessagesWithProfiles(true, history, nil, now, reg, "   ")
 	if err != nil {
 		t.Fatalf("组装失败: %v", err)
 	}
@@ -308,7 +302,7 @@ func TestBuildPlannerMessagesOrdersHistoryAndBotReplies(t *testing.T) {
 	// 机器人自述夹在两条外部消息之间，排序后应回到中间。
 	botReplies := []BotReply{{Text: "第二句", At: base.Add(time.Minute)}}
 
-	msgs, err := b.BuildPlannerMessages(true, history, botReplies, base.Add(3*time.Minute), testAvailability(), tool.NewRegistry())
+	msgs, err := b.BuildPlannerMessages(true, history, botReplies, base.Add(3*time.Minute), tool.NewRegistry())
 	if err != nil {
 		t.Fatalf("组装失败: %v", err)
 	}
@@ -353,7 +347,7 @@ func TestBuildPlannerMessagesAttachesImagesOnlyWhenVisual(t *testing.T) {
 		t.Fatal("配置应当是视觉模型")
 	}
 	b := newTestPromptBuilder(t, cfg)
-	msgs, err := b.BuildPlannerMessages(true, history, nil, time.Now(), testAvailability(), tool.NewRegistry())
+	msgs, err := b.BuildPlannerMessages(true, history, nil, time.Now(), tool.NewRegistry())
 	if err != nil {
 		t.Fatalf("组装失败: %v", err)
 	}
@@ -364,7 +358,7 @@ func TestBuildPlannerMessagesAttachesImagesOnlyWhenVisual(t *testing.T) {
 	// 关掉 visual：不该再挂图片。
 	cfg.LLM.Models[0].Visual = false
 	b = newTestPromptBuilder(t, cfg)
-	msgs, err = b.BuildPlannerMessages(true, history, nil, time.Now(), testAvailability(), tool.NewRegistry())
+	msgs, err = b.BuildPlannerMessages(true, history, nil, time.Now(), tool.NewRegistry())
 	if err != nil {
 		t.Fatalf("组装失败: %v", err)
 	}
@@ -387,10 +381,10 @@ func anyImages(msgs []llm.Message) bool {
 func TestImagesOf(t *testing.T) {
 	pngBytes := testPNG(t)
 
-	if got := imagesOf(nil); got != nil {
+	if got := imagesOf(nil, 0); got != nil {
 		t.Errorf("nil 消息应返回 nil，实际 %v", got)
 	}
-	if got := imagesOf(&domain.Message{PlainText: "只有文字"}); len(got) != 0 {
+	if got := imagesOf(&domain.Message{PlainText: "只有文字"}, 0); len(got) != 0 {
 		t.Errorf("无图应返回空，实际 %v", got)
 	}
 
@@ -399,7 +393,7 @@ func TestImagesOf(t *testing.T) {
 	// QQ 给的 contentType 经常是 application/octet-stream，不可信。
 	got := imagesOf(&domain.Message{Segments: []domain.Segment{{
 		Type: domain.SegmentImage, Binary: pngBytes,
-	}}})
+	}}}, 0)
 	want := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 	if len(got) != 1 || got[0] != want {
 		t.Errorf("PNG 直传处理不对，实际 %v", got)
@@ -408,7 +402,7 @@ func TestImagesOf(t *testing.T) {
 	// 表情包走同一条通道。
 	got = imagesOf(&domain.Message{Segments: []domain.Segment{{
 		Type: domain.SegmentEmoji, Binary: pngBytes,
-	}}})
+	}}}, 0)
 	if len(got) != 1 || got[0] != want {
 		t.Errorf("表情包也应被转成 data URL，实际 %v", got)
 	}
@@ -416,7 +410,7 @@ func TestImagesOf(t *testing.T) {
 	// 没有 Binary 的图（只给了 URL 还没下载）要跳过，不能发空 data URL。
 	got = imagesOf(&domain.Message{Segments: []domain.Segment{{
 		Type: domain.SegmentImage, URL: "https://example.com/a.png",
-	}}})
+	}}}, 0)
 	if len(got) != 0 {
 		t.Errorf("无二进制应跳过，实际 %v", got)
 	}
@@ -425,7 +419,7 @@ func TestImagesOf(t *testing.T) {
 	// 那会让服务端 400，整轮思考失败。
 	got = imagesOf(&domain.Message{Segments: []domain.Segment{{
 		Type: domain.SegmentImage, Binary: []byte("not an image at all"),
-	}}})
+	}}}, 0)
 	if len(got) != 0 {
 		t.Errorf("无法识别的格式应丢弃，实际 %v", got)
 	}
@@ -435,7 +429,7 @@ func TestImagesOf(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		segs = append(segs, domain.Segment{Type: domain.SegmentImage, Binary: pngBytes})
 	}
-	got = imagesOf(&domain.Message{Segments: segs})
+	got = imagesOf(&domain.Message{Segments: segs}, 0)
 	if len(got) != 4 {
 		t.Errorf("最多 4 张，实际 %d 张", len(got))
 	}
@@ -516,8 +510,11 @@ func TestBuildReplyerMessages(t *testing.T) {
 	}
 
 	// 回复指引在末尾块之前。
-	if !strings.Contains(msgs[len(msgs)-3].Content, "【回复信息参考】") {
-		t.Errorf("回复指引应在末尾块之前")
+	//
+	// 1.4.8 把它从自加的「【回复信息参考】」换成了模板渲染的
+	// 「对话局面与关键事实：\n“…”」（reply_conversation_analysis.prompt）。
+	if !strings.Contains(msgs[len(msgs)-3].Content, "对话局面与关键事实：") {
+		t.Errorf("对话局面块应在末尾块之前，实际 %q", msgs[len(msgs)-3].Content)
 	}
 
 	// system 里必须是配置的基础风格，不能被篇幅要求覆盖。
@@ -527,7 +524,7 @@ func TestBuildReplyerMessages(t *testing.T) {
 
 	// 没有回复指引时不该凭空造一个空的参考块。
 	// 注意只看 user 消息：replyer 模板的 system 段本身就提了一句
-	// 「你可以参考【回复信息参考】中的信息」，那是模板文字、不是注入块。
+	// 「你可以参考「对话局面与关键事实」中的信息」，那是模板文字、不是注入块。
 	msgs, _, err = b.BuildReplyerMessages(ReplyerPromptInput{
 		IsGroup: true, History: history, Now: base,
 	})
@@ -535,7 +532,7 @@ func TestBuildReplyerMessages(t *testing.T) {
 		t.Fatalf("组装失败: %v", err)
 	}
 	for _, m := range msgs {
-		if m.Role == llm.RoleUser && strings.Contains(m.Content, "【回复信息参考】") {
+		if m.Role == llm.RoleUser && strings.Contains(m.Content, "对话局面与关键事实") {
 			t.Errorf("空指引时不该出现参考块：%q", m.Content)
 		}
 	}
@@ -682,7 +679,7 @@ func TestImagesOfSkipsNonMediaSegments(t *testing.T) {
 		{Type: domain.SegmentImage, Binary: pngBytes},
 	}}
 
-	got := imagesOf(msg)
+	got := imagesOf(msg, 0)
 	if len(got) != 1 {
 		t.Errorf("应只取 image/emoji 段，实际得到 %d 张", len(got))
 	}

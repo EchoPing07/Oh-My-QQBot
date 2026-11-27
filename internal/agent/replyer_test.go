@@ -95,7 +95,7 @@ func TestReplyerMessageOrder(t *testing.T) {
 	}
 
 	// 只查 user 消息：replyer 模板的 system 段本身就写着
-	// 「你可以参考【回复信息参考】中的信息」，那是模板文字、不是注入块。
+	// 「你可以参考「对话局面与关键事实」中的信息」，那是模板文字、不是注入块。
 	idx := func(needle string) int {
 		for i, m := range msgs {
 			if m.Role == llm.RoleUser && strings.Contains(m.Content, needle) {
@@ -106,7 +106,7 @@ func TestReplyerMessageOrder(t *testing.T) {
 	}
 
 	habits := idx("【表达习惯参考】")
-	reference := idx("【回复信息参考】")
+	reference := idx("对话局面与关键事实：")
 	reaction := idx("【关键词反应】")
 	final := idx("当前时间：")
 	style := idx(prompt.ReplyerStyleHint("简短表达"))
@@ -115,7 +115,7 @@ func TestReplyerMessageOrder(t *testing.T) {
 		name string
 		at   int
 	}{
-		{"表达习惯", habits}, {"回复参考", reference}, {"关键词反应", reaction},
+		{"表达习惯", habits}, {"对话局面", reference}, {"关键词反应", reaction},
 		{"末尾块", final}, {"篇幅要求", style},
 	}
 	for _, o := range order {

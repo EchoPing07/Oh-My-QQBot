@@ -34,17 +34,26 @@ import (
 //   - group_card 是「用户的群名片」，不是群名
 //   - quote 是**属性**，不是正文。引用关系放在元信息里，
 //     被引用正文另外拼在正文开头（见 RenderMessage）
+//
+// msg_id 与 quote 都经过 toDisplayMessageID 缩短（见 alias.go）：
+// QQ 官方的 `ROBOT1.0_…` 约 100 字符，全量显示时 40 条历史等于 4K token
+// 纯 ID，而且模型抄错一个字符工具就失败。参考实现 planner_messages.py:48,86
+// 同样对这两个属性调 to_display_message_id。
 func MessagePrefix(msg *domain.Message) string {
 	attrs := make([]string, 0, 5)
 
-	if msg.MessageID != "" {
-		attrs = append(attrs, fmt.Sprintf(`msg_id="%s"`, html.EscapeString(msg.MessageID)))
+	if id := toDisplayMessageID(msg.MessageID); id != "" {
+		attrs = append(attrs, fmt.Sprintf(`msg_id="%s"`, html.EscapeString(id)))
 	}
 
 	// quote 属性：本条消息引用了哪条（可能多条，逗号分隔）。
 	// 与参考实现 insert 在 time 之前（planner_messages.py:58-60）。
 	if quoteIDs := QuoteIDs(msg); len(quoteIDs) > 0 {
-		attrs = append(attrs, fmt.Sprintf(`quote="%s"`, html.EscapeString(strings.Join(quoteIDs, ","))))
+		displayIDs := make([]string, 0, len(quoteIDs))
+		for _, id := range quoteIDs {
+			displayIDs = append(displayIDs, toDisplayMessageID(id))
+		}
+		attrs = append(attrs, fmt.Sprintf(`quote="%s"`, html.EscapeString(strings.Join(displayIDs, ","))))
 	}
 
 	attrs = append(attrs, fmt.Sprintf(`time="%s"`, msg.ReceivedAt.Format("15:04:05")))
@@ -192,16 +201,4 @@ func RenderMessages(msgs []*domain.Message) string {
 // 对应 MaiBot 的 _build_current_time_user_message。
 func TimeUserMessage(t time.Time) string {
 	return fmt.Sprintf("当前时间：%s", t.Format("2006-01-02 15:04:05 Monday"))
-}
-
-// ExtractMsgID 从 Planner 传入的 msg_id 参数里取真实 ID。
-//
-// Planner 可能传：
-//   - 完整的平台消息 ID
-//   - 空串（表示回复最新消息）
-func resolveMsgID(raw string, fallback string) string {
-	if s := strings.TrimSpace(raw); s != "" {
-		return s
-	}
-	return fallback
 }

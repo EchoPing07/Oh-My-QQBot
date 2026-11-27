@@ -3,7 +3,7 @@ package agent
 // runtime 里那些「可以脱离会话主循环测」的部分：
 //   - memory_runtime.go 的检索/画像/表情包（依赖 store 与 embedding，不起 goroutine）
 //   - quote.go 里依赖 Runtime 字段的判定（quoteFrequency / findMessageByID / decideQuote）
-//   - runtime.go 里的纯函数（pickImageBinary / buildAtSegments / scene / truncateRunes）
+//   - runtime.go 里的纯函数（pickImageBinary / buildAtSegments / scene / messageShape）
 //
 // 刻意不测 NewRuntime / run / think：那些要起 goroutine、要模拟 QQ 链路，
 // 已有 internal/mock 的跨包场景测试兜底。
@@ -120,27 +120,6 @@ func (s *testSender) SendSegments(_ context.Context, _, _ string, segments []dom
 	return domain.SendResult{MessageIDs: s.nextIDs}, nil
 }
 
-// TestTruncateRunesKeepsUTF8 验证画像截断不劈坏汉字。
-func TestTruncateRunesKeepsUTF8(t *testing.T) {
-	long := strings.Repeat("木", 50)
-
-	// 未超限：原样返回，不追加省略号。
-	if got := truncateRunes("短文本", 10); got != "短文本" {
-		t.Errorf("未超限时应原样返回，实际 %q", got)
-	}
-	if got := truncateRunes(long, 50); got != long {
-		t.Errorf("正好等于上限时不该截断")
-	}
-
-	got := truncateRunes(long, 10)
-	if !utf8.ValidString(got) {
-		t.Fatal("截断后不是合法 UTF-8")
-	}
-	if got != strings.Repeat("木", 10)+"..." {
-		t.Errorf("截断结果 = %q", got)
-	}
-}
-
 // TestScene 验证出站场景字符串（QQ 适配器按它选接口）。
 func TestScene(t *testing.T) {
 	r := &Runtime{isGroup: true}
@@ -223,7 +202,7 @@ func TestSendAttachedImages(t *testing.T) {
 	}
 
 	// 没有要发的图：直接返回，不该调用 sender。
-	ids, err := r.sendAttachedImages(context.Background(), nil)
+	ids, err := r.sendAttachedImages(context.Background(), "", nil)
 	if err != nil || ids != nil {
 		t.Errorf("空输入应返回 nil,nil，实际 %v,%v", ids, err)
 	}
@@ -231,7 +210,7 @@ func TestSendAttachedImages(t *testing.T) {
 		t.Errorf("空输入不该发送")
 	}
 
-	ids, err = r.sendAttachedImages(context.Background(), []tool.AttachPic{
+	ids, err = r.sendAttachedImages(context.Background(), "", []tool.AttachPic{
 		{MsgID: "m1", Index: 1},
 		{MsgID: "不存在", Index: 0}, // 目标不在上下文：跳过
 		{MsgID: "m1", Index: 9},  // 越界：跳过
@@ -557,48 +536,6 @@ func TestEmojiIDByHash(t *testing.T) {
 	}
 }
 
-// TestRandN 验证随机取模的边界。
-func TestRandN(t *testing.T) {
-	r := &Runtime{}
-	for _, n := range []int{-1, 0, 1} {
-		if got := r.randN(n); got != 0 {
-			t.Errorf("randN(%d) = %d，期望 0", n, got)
-		}
-	}
-	for i := 0; i < 200; i++ {
-		if got := r.randN(5); got < 0 || got >= 5 {
-			t.Fatalf("randN(5) 越界：%d", got)
-		}
-	}
-}
-
-// TestDedupeSummaries 验证按 ID 去重并保持顺序。
-func TestDedupeSummaries(t *testing.T) {
-	// 空输入返回空切片（不是 nil）。
-	if got := dedupeSummaries(nil); len(got) != 0 {
-		t.Errorf("空输入应返回空切片，实际 %v", got)
-	}
-
-	in := []*store.MemorySummary{
-		{ID: 1, Summary: "a"},
-		{ID: 2, Summary: "b"},
-		nil,
-		{ID: 1, Summary: "a 重复"},
-		{ID: 3, Summary: "c"},
-	}
-	got := dedupeSummaries(in)
-	if len(got) != 3 {
-		t.Fatalf("去重后应剩 3 条，实际 %d", len(got))
-	}
-	order := []int64{1, 2, 3}
-	for i, want := range order {
-		if got[i].ID != want {
-			t.Errorf("第 %d 条 ID = %d，期望 %d（顺序必须保持）", i, got[i].ID, want)
-		}
-	}
-}
-
-// TestFilterByPerson 验证人物过滤的两种命中方式。
 func TestFilterByPerson(t *testing.T) {
 	in := []*store.MemorySummary{
 		{ID: 1, Summary: "聊了别的", Participants: []string{"小明", "小红"}},

@@ -2,8 +2,8 @@ package agent
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/config"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
@@ -72,11 +72,13 @@ func newKeywordMatcher(rules []config.KeywordRule) *keywordMatcher {
 
 // match 返回命中规则拼成的提示文本，没命中返回空串。
 //
-// 输出格式逐字照抄参考实现：
+// 输出格式逐字照抄参考实现 keyword_reaction.py:44-49：
 //
-//	【关键词反应】
-//	最新消息命中了预设反应规则，请在回复时优先参考以下要求：
-//	- <reaction>
+//	lines = "\n".join(f"- {reaction}" for reaction in reactions)
+//	return f"【关键词反应】\n最新消息命中了预设反应规则，请在回复时优先参考以下要求：\n{lines}"
+//
+// 注意：**结尾没有换行**。我们第一版每条后面都 WriteString("\n")，
+// 于是末尾多一个换行；它不会报错，只是提示词里多一个空行。
 func (m *keywordMatcher) match(text string) string {
 	if m == nil || strings.TrimSpace(text) == "" {
 		return ""
@@ -84,25 +86,37 @@ func (m *keywordMatcher) match(text string) string {
 
 	var reactions []string
 	for _, rule := range m.rules {
-		// 关键词走子串匹配，与参考实现一致：它用的是 `keyword in match_text`。
+		// 关键词优先：命中关键词就直接进下一条规则，不再跑正则。
+		//
+		// 对齐 keyword_reaction.py:25-27：
+		//   if keywords and any(keyword in text for keyword in keywords):
+		//       reactions.append(reaction); continue
+		//
+		// 这里必须用独立的 matched 标志，不能像第一版那样拿
+		// 「上一次追加的 reaction 文本」当「本条规则已命中」用 ——
+		// 两条规则的 reaction 文本相同时会漏掉后一条的正则匹配，
+		// 而且不报任何错，用户只看到「某条规则不生效」。
+		matched := false
+		// 关键词走子串匹配，与参考实现一致（`keyword in text`）。
 		for _, kw := range rule.keywords {
 			if strings.Contains(text, kw) {
 				reactions = append(reactions, rule.reaction)
+				matched = true
 				break
 			}
 		}
-		// 正则与关键词是 OR 关系：命中了关键词就不必再跑正则。
-		already := len(reactions) > 0 && reactions[len(reactions)-1] == rule.reaction
-		if already {
+		if matched {
 			continue
 		}
+
+		// 关键词没命中才跑正则。
 		for _, re := range rule.regex {
-			found := re.FindStringSubmatch(text)
-			if found == nil {
+			loc := re.FindStringSubmatchIndex(text)
+			if loc == nil {
 				continue
 			}
-			// 支持 $1 捕获组替换，与参考实现的 _replace_regex_capture_groups 等价。
-			reactions = append(reactions, expandCaptures(rule.reaction, found))
+			// 捕获组用 [名称] 语法，对齐参考实现的 _replace_capture_groups。
+			reactions = append(reactions, expandNamedCaptures(rule.reaction, re, text, loc))
 			break
 		}
 	}
@@ -111,42 +125,129 @@ func (m *keywordMatcher) match(text string) string {
 		return ""
 	}
 
-	var b strings.Builder
-	b.WriteString("【关键词反应】\n")
-	b.WriteString("最新消息命中了预设反应规则，请在回复时优先参考以下要求：\n")
+	lines := make([]string, 0, len(reactions))
 	for _, r := range reactions {
-		b.WriteString("- ")
-		b.WriteString(r)
-		b.WriteString("\n")
+		lines = append(lines, "- "+r)
 	}
-	return b.String()
+	return "【关键词反应】\n" +
+		"最新消息命中了预设反应规则，请在回复时优先参考以下要求：\n" +
+		strings.Join(lines, "\n")
 }
 
-// expandCaptures 把 $1 / $name 替换成捕获组内容。
-func expandCaptures(reaction string, groups []string) string {
-	if len(groups) <= 1 {
-		return reaction
-	}
+// expandNamedCaptures 把 reaction 里的 [名称] 换成同名捕获组的内容。
+//
+// 对齐参考实现 keyword_reaction.py:8-12：
+//
+//	def _replace_capture_groups(reaction, match):
+//	    for group_name, group_value in match.groupdict().items():
+//	        reaction = reaction.replace(f"[{group_name}]", group_value or "")
+//
+// # 一处无法照抄的语言差异
+//
+// 参考实现用 Python 的命名组，组名**可以是中文**（`(?P<称呼>...)`）。
+// Go 的 regexp 只接受 ASCII 组名，实测：
+//
+//	regexp.Compile(`(?P<称呼>x)`) → error parsing regexp: invalid named capture
+//	regexp.Compile(`(?P<name>x)`)  → OK
+//
+// 所以「中文组名 + [中文占位]」这条组合在 Go 里编译期就过不去。
+// 两条路：
+//  1. 要求用户写 ASCII 组名（破坏「照抄参考实现」的配置兼容性）；
+//  2. 把中文占位当成**位置占位**处理。
+//
+// 选 2：`[任何非 ASCII 标识符]` 按出现顺序映射到第 1、2、3…个捕获组。
+// 理由：用户从 MaiBot 搬配置过来时，正则里写 `(?P<称呼>...)` 会被我们
+// 的 Validate 拒绝（编译失败），此时用户唯一能写的就是未命名组 `(...)`；
+// 而未命名组在参考实现里没有名字，用户仍会在 reaction 里写 `[称呼]`。
+// 按位置映射能让这类配置直接可用，且不需要用户理解 Go 与 Python 的差异。
+//
+// 优先匹配同名 ASCII 组；找不到同名组时按位置取。
+func expandNamedCaptures(reaction string, re *regexp.Regexp, text string, loc []int) string {
+	names := re.SubexpNames()
+	groupCount := len(loc)/2 - 1
+
 	out := reaction
-	for i := len(groups) - 1; i >= 1; i-- {
-		out = strings.ReplaceAll(out, "$"+itoa(i), groups[i])
+	// 第一轮：同名 ASCII 组，语义最明确，优先。
+	for i, name := range names {
+		if i == 0 || name == "" {
+			continue
+		}
+		out = strings.ReplaceAll(out, "["+name+"]", groupValue(text, loc, i))
+	}
+
+	// 第二轮：剩下的 [中文占位] 按出现顺序映射到尚未用掉的捕获组。
+	out = replacePositionalPlaceholders(out, text, loc, groupCount)
+
+	// 第三轮：数字语法兜底（我们自己的历史配置在用）。
+	for i := groupCount; i >= 1; i-- {
+		if loc[2*i] < 0 || loc[2*i+1] < 0 {
+			continue
+		}
+		out = strings.ReplaceAll(out, "$"+strconv.Itoa(i), text[loc[2*i]:loc[2*i+1]])
 	}
 	return out
 }
 
-// itoa 是 strconv.Itoa 的最小替代，避免为了一个数字引入 import。
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+// groupValue 安全地取第 i 个捕获组的值。未参与匹配时返回空串
+// （对齐参考实现的 `group_value or ""`）。
+func groupValue(text string, loc []int, i int) string {
+	if 2*i+1 >= len(loc) || loc[2*i] < 0 || loc[2*i+1] < 0 {
+		return ""
 	}
-	var buf [4]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
+	return text[loc[2*i]:loc[2*i+1]]
+}
+
+// replacePositionalPlaceholders 把剩余的中文占位按出现顺序映射到捕获组。
+//
+// 只在「占位不是 ASCII 组名」时介入 —— ASCII 组名在第一轮已经处理过，
+// 这里再遇到说明该名字没有对应的捕获组，正好按位置兜底。
+//
+// 实现上必须**一次遍历重建**，不能在原串上边算索引边替换：
+// 替换会让后面的索引整体偏移（第一版就是从后往前替换仍越界，
+// 因为索引是在替换前的字符串上算出来的）。
+func replacePositionalPlaceholders(reaction, text string, loc []int, groupCount int) string {
+	matches := placeholderPattern.FindAllStringSubmatchIndex(reaction, -1)
+	if len(matches) == 0 {
+		return reaction
 	}
-	return string(buf[i:])
+
+	var b strings.Builder
+	next := 1
+	prev := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		nameStart, nameEnd := m[2], m[3]
+
+		b.WriteString(reaction[prev:start])
+		prev = end
+
+		name := reaction[nameStart:nameEnd]
+		// ASCII 组名已由第一轮处理过；没有剩余捕获组时保持原样。
+		if isASCII(name) || next > groupCount {
+			b.WriteString(reaction[start:end])
+			continue
+		}
+		b.WriteString(groupValue(text, loc, next))
+		next++
+	}
+	b.WriteString(reaction[prev:])
+	return b.String()
+}
+
+// placeholderPattern 匹配 reaction 里的 [占位名]。
+//
+// 用非贪婪的单行字符类，限定 1~32 个字符且不含方括号，
+// 避免把长句子里的方括号内容整个吞掉。
+var placeholderPattern = regexp.MustCompile(`\[([^\[\]]{1,32})\]`)
+
+// isASCII 判断字符串是否全是 ASCII 字符。
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // lastUserText 返回最近一条用户消息的纯文本，用于关键词匹配。
@@ -212,6 +313,3 @@ func formatExpression(situation, style string) string {
 	}
 	return "当「" + situation + "」时，可以「" + style + "」"
 }
-
-// nowUnix 返回当前 Unix 秒，抽出来便于测试替换。
-func nowUnix() int64 { return time.Now().Unix() }

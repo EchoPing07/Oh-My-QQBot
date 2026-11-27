@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -102,6 +103,13 @@ func (r *Replyer) Generate(ctx context.Context, in ReplyInput) (string, error) {
 	// 无论成败都记一笔，失败那次最需要回看。
 	r.recordReplyer(ctx, in, resp, err)
 	if err != nil {
+		// 空响应在 llm 层就被判成错误了（ErrEmptyResponse，对齐参考实现
+		// openai_client.py:1339-1340）。这里翻译成 Replyer 自己的语义：
+		// 「模型没给出正文」对 Replyer 而言就是空内容，
+		// 报原始错误会让排查的人以为是网络/鉴权问题。
+		if errors.Is(err, llm.ErrEmptyResponse) {
+			return "", fmt.Errorf("Replyer 返回空内容（模型没有产出正文，可能是 max_tokens 全花在推理上）")
+		}
 		return "", fmt.Errorf("Replyer 请求失败: %w", err)
 	}
 

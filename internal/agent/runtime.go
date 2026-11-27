@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +38,24 @@ type Sender interface {
 	// 需要 @ 与图片时必须走这个接口：QQ 侧 @ 只能靠 markdown 段的
 	// <qqbot-at-user /> 渲染，图片要靠富媒体段，纯文本接口表达不了。
 	SendSegments(ctx context.Context, scene, target string, segments []domain.Segment, passiveTo string, quote domain.Reference) (domain.SendResult, error)
+}
+
+// emojiPicker 是按情绪选表情包的最小能力。
+//
+// 由 emoji.Manager 的 PickEmoji 方法实现。这里刻意声明成接口而不是
+// 直接写 *emoji.Manager，有两个理由：
+//
+//  1. 装配口 RuntimeOptions.Emoji 是 any（由 router.Hub 转发，
+//     Hub 手里的类型是 router.EmojiCollector 接口）。断言到这个接口
+//     就能用，不需要 router 侧做类型断言。
+//  2. 返回值全是基础类型。若返回 emoji.Pick 这类自定义结构，
+//     接口签名就必须逐字相同，跨包断言必然失败 —— 而 Go 的接口
+//     不认「字段一样」的两个类型。
+//
+// 返回 ok=false 而不是 error：选不到（库空、没有贴合的）是正常情况，
+// 不是错误 —— 报错会让模型以为自己操作错了然后重试，白烧一轮。
+type emojiPicker interface {
+	PickEmoji(ctx context.Context, emotion string) (hash, path, description string, ok bool)
 }
 
 // Runtime 是一个聊天流的状态机。
@@ -77,6 +97,17 @@ type Runtime struct {
 	// 记忆检索会自动降级为关键词检索。
 	embedding *embedding.Client
 
+	// emojiPicker 是按情绪选表情包的能力，可以为 nil。
+	//
+	// 声明成小的本地接口而不是 *emoji.Manager 或 any：
+	//   - agent 不直接 import emoji 包，选图算法与 agent 运行时可独立演进
+	//   - 测试可以注入一个只有三行的假实现，不必造真库真文件
+	//
+	// 为 nil 时表情包功能整体不可用（PickEmoji 返回 false），
+	// 这与「表情包开关关闭」的表现一致 —— 调用方本来就按「选不到」处理，
+	// 不会报错也不会重试。
+	emojiPicker emojiPicker
+
 	// 人物画像生成器。数据库不可用时为 nil。
 	profileBuilder *memory.ProfileBuilder
 
@@ -97,6 +128,65 @@ type Runtime struct {
 	pending    []*domain.Message
 	botReplies []BotReply
 
+	// toolTurns 是本会话最近几轮的工具调用段落（成对的
+	// assistant(tool_calls) + tool 结果）。
+	//
+	// 对应参考实现 reasoning_engine.py:1735-1746：每个工具结果都 append 到
+	// `_chat_history`，所以下一批 Planner 请求能看到上一批查到了什么。
+	//
+	// 三条约束（改之前先看）：
+	//  1. **只在内存里、重启即丢**。工具结果可能带 base64 图片，
+	//     绝不能进 DB（AGENTS 第 24 条）。参考实现同样不落库（那是会话内状态）；
+	//  2. tool_call_id 必须原样保留并配对，缺一半服务端直接 400；
+	//  3. 条数按 toolTurnsMaxMessages 封顶（一次思考最多 16 轮 × 若干工具），
+	//     否则长跑会话的上下文会被工具结果吃掉。
+	//
+	// 只由 run 协程读写（与 history/pending 同一条协程），不需要加锁。
+	toolTurns []llm.Message
+
+	// summaryText / summaryAt 是最近一次「聊天回想」摘要，作为常驻参考注入。
+	//
+	// 对应参考实现 context/compaction.py:48-83 的 ContextSummaryMessage：
+	// 裁切上下文时把被丢掉的那段压成一条摘要，插在历史**最前面**，
+	// 且每次请求都带（chat_loop_service.py:1621-1638 的 always-selected）。
+	//
+	// 为什么不塞进 r.history：会被 trimHistory 再次裁掉，
+	// 也会被 historyBefore 当成外部消息做位置截断 —— 它的角色是
+	// 「内部参考」，不是聊天消息。
+	//
+	// 只保留最新一条（参考实现也是单条滚动状态），否则长跑后会累积成几十条。
+	//
+	// 写在两个协程里：run 协程写、run 协程读（摘要 goroutine 通过
+	// 投递 channel 交回，见 summaryResult），所以仍然不需要锁。
+	summaryText string
+	summaryAt   time.Time
+
+	// pendingSummary 是等着被摘要的消息。
+	//
+	// 原来「摘要正在跑时整批丢弃」（`if r.summarizing { return }`），
+	// 被裁掉的那批就永久消失了 —— 既进不了摘要，也已经从 history 里删了。
+	// 现在改成排队合并：当前摘要完成后再跑一批（参考实现 compaction 也是
+	// 「一批压缩一次」，不会因为上一批还没完就丢掉新材料）。
+	pendingSummary []*domain.Message
+
+	// pendingWaitReceipt 是等着补进下一次请求的 wait 到期回执。
+	//
+	// 依赖 toolTurns 那套机制：tool 消息必须与 assistant 的 tool_calls 配对，
+	// 所以这里存的是**成对的两条**（tool_calls 已在 toolTurns 里时只存 tool 一条）。
+	// 见 onWaitFired 与 think。
+	pendingWaitReceipt []llm.Message
+
+	// summaryResult 是摘要 goroutine 把结果交回 run 协程的通道。
+	//
+	// 走 channel 而不是让 goroutine 直接写 r.summaryText：
+	// 那会变成跨协程裸字段写入（AGENTS 第 68 条那类问题）。
+	summaryResult chan summaryOutcome
+
+	// waitStartedAt 是本次 wait 的开始时刻，用于回执里的 elapsed_seconds。
+	waitStartedAt time.Time
+	// waitRequestedSeconds 是本次 wait 的原始秒数（回执里的 requested_seconds）。
+	waitRequestedSeconds float64
+
 	// lastBatch 是当前这轮思考的触发消息批次。
 	//
 	// 工具层需要它做两件事：
@@ -105,13 +195,15 @@ type Runtime struct {
 	// 它是每轮 think 开始时的一份快照，不参与持久化。
 	lastBatch []*domain.Message
 
-	// 最近外部消息间隔，用于空窗补偿。
-	lastExternalAt        float64
-	recentIntervals       []intervalSample
-	lastExternalMonotonic float64
-
 	// 打断控制。
 	cancel context.CancelFunc
+
+	// lastPromptTokens 是最近一次 Planner 请求的输入 token 数，
+	// 供 token 模式下的上下文裁切判断使用。
+	//
+	// 只由 run 协程写（think 里拿到 TurnResult 后），也只由它读
+	// （trimHistory 在 onMessage 里被调用 —— 那是同一条协程）。
+	lastPromptTokens int
 
 	// 工具运行时。
 	toolState *State
@@ -155,11 +247,6 @@ type Runtime struct {
 	lastActiveNano atomic.Int64
 }
 
-// intervalSample 是一条外部消息的到达时刻。
-type intervalSample struct {
-	at float64
-}
-
 // RuntimeOptions 是创建 Runtime 的参数。
 type RuntimeOptions struct {
 	Config    *config.Store
@@ -176,6 +263,12 @@ type RuntimeOptions struct {
 	BotName   string
 	// Embedding 可以为 nil（未配置向量模型时）。
 	Embedding *embedding.Client
+	// Emoji 是按情绪选表情包的能力，可以为 nil。
+	//
+	// 用 any 而不是具体类型：填写方是 router.Hub，而 Hub 不该 import
+	// agent 里的 EmojiRef，更不该和 emoji 包的类型绑定。
+	// 装配期在这里做一次能力断言（鸭子类型），断言失败静默降级。
+	Emoji any
 	// OnSaved 在出站消息落库成功后回调。可以为 nil。
 	// sessionID 由 Runtime 自己填（回调签名带参数是为了与
 	// router.MessageNotifier 对齐，hub 直接把方法值传进来）。
@@ -199,6 +292,7 @@ func NewRuntime(parent context.Context, opts RuntimeOptions) *Runtime {
 		sender:       opts.Sender,
 		inbox:        make(chan *domain.Message, 64),
 		waitRequest:  make(chan float64, 4),
+		summaryResult: make(chan summaryOutcome, 4),
 		key:          opts.Key,
 		sessionID:    opts.SessionID,
 		isGroup:      opts.Key.Scope == domain.ScopeGroup,
@@ -218,27 +312,16 @@ func NewRuntime(parent context.Context, opts RuntimeOptions) *Runtime {
 	r.touchActive()
 
 	// 门控调度。
-	r.scheduler = gate.NewScheduler(
-		cfg.Chat.Timing.ReplyTriggerMode == "dynamic",
-		gate.BackoffConfig{
-			BaseSeconds:        cfg.Chat.Timing.NoActionBackoffBaseSeconds,
-			CapSeconds:         cfg.Chat.Timing.NoActionBackoffCapSeconds,
-			StartCount:         cfg.Chat.Timing.NoActionBackoffStartCount,
-			BypassPendingCount: cfg.Chat.Timing.NoActionBackoffBypassPending,
-		},
-	)
+	//
+	// 一个 Scheduler 对应一个会话：批次去重与轮次记账都是每会话状态。
+	// 对齐参考实现 turn_trigger/scheduler.py + scenes/{group,private}/scheduling.py。
+	r.scheduler = gate.NewScheduler(r.isGroup, nil)
 
 	// 工具运行时状态。
 	r.toolState = &State{
-		maxRounds: 8,
+		maxRounds: DefaultMaxInternalRounds,
 		registry:  opts.Registry,
 		botName:   opts.BotName,
-		avail: tool.Availability{
-			SessionID: opts.SessionID,
-			IsGroup:   r.isGroup,
-			GroupID:   opts.Key.TargetID,
-			Platform:  opts.Key.Platform,
-		},
 	}
 
 	// 组件。
@@ -250,6 +333,7 @@ func NewRuntime(parent context.Context, opts RuntimeOptions) *Runtime {
 		r.profileBuilder = memory.NewProfileBuilder(opts.Config, opts.LLM, opts.Store)
 	}
 	r.embedding = opts.Embedding
+	r.emojiPicker = resolveEmojiPicker(opts.Emoji)
 
 	// 从数据库恢复最近上下文。
 	//
@@ -262,6 +346,29 @@ func NewRuntime(parent context.Context, opts RuntimeOptions) *Runtime {
 	go r.run()
 
 	return r
+}
+
+// resolveEmojiPicker 把装配进来的任意对象断言成选图能力。
+//
+// 装配方是 router.Hub，它手里只有 router.EmojiCollector 接口
+// （那是「收表情包」的能力，不是「选表情包」）。所以这里必须做能力断言：
+// 断言失败就静默降级成 nil，表情包发送退化为「选不到」。
+//
+// 为什么打 debug 日志而不是错误日志：mock harness 与部分部署本来就不装配
+// 表情包管理器（Emoji 为 nil），那是合法状态。但如果是「装配了却断言失败」，
+// 表现会是「配了表情包但它还是随机发 / 根本不发」而无迹可查 ——
+// 一行 debug 日志是唯一的线索，别删。
+func resolveEmojiPicker(v any) emojiPicker {
+	if v == nil {
+		return nil
+	}
+	p, ok := v.(emojiPicker)
+	if !ok {
+		logx.Get("agent.runtime").Debug("装配的 Emoji 未实现选图能力，表情包发送将不可用",
+			"type", fmt.Sprintf("%T", v))
+		return nil
+	}
+	return p
 }
 
 // restoreRecentContext 从消息库载入最近上下文。
@@ -474,6 +581,9 @@ func (r *Runtime) run() {
 
 		case seconds := <-r.waitRequest:
 			armWait(seconds)
+
+		case outcome := <-r.summaryResult:
+			r.applySummaryOutcome(outcome)
 		}
 	}
 }
@@ -496,20 +606,33 @@ func (r *Runtime) onMessage(msg *domain.Message, armDebounce func(float64)) {
 	r.pending = append(r.pending, msg)
 	r.trimHistory()
 
-	// 记录到达间隔，供空窗补偿。
-	now := chat.Monotonic()
-	if r.lastExternalMonotonic > 0 {
-		r.recentIntervals = append(r.recentIntervals, intervalSample{at: now})
-		r.pruneIntervals(now)
-	}
-	r.lastExternalMonotonic = now
-	r.lastExternalAt = now
+	// 到达间隔采样已删除。
+	//
+	// 它原本只服务于 frequency.go 的空窗补偿（1.3.12 的
+	// FrequencyThresholdTurnGate）。1.4.8 把整套阈值门控删掉了，
+	// 换成「每批一次抽签 + 静默查看」，不再需要平均间隔。
+	// 留着只会让后来人以为平均间隔还在影响门控。
 
-	// @ 或提及 → 强制触发。
-	if msg.IsAt || (msg.IsMentioned && r.cfg.Get().Chat.Timing.MentionedBotReply) ||
-		(msg.IsAt && r.cfg.Get().Chat.Timing.InevitableAtReply) {
+	// 强制触发判定。
+	//
+	// 逐字对齐参考实现 refs/MaiBot/src/maisaka/scenes/group/behavior.py:68-74：
+	//
+	//	boost >= 1.0
+	//	or (is_at and inevitable_at_reply)
+	//	or (is_mentioned and mentioned_bot_reply)
+	//
+	// 这里曾经写成 `msg.IsAt || (IsMentioned && MentionedBotReply) || (IsAt && InevitableAtReply)`。
+	// 第一项 `msg.IsAt ||` 把后两项全部短路了，后果是
+	// **`inevitable_at_reply` 变成死配置** —— 界面上能关，行为不变。
+	// 而 cfgaudit 查不出来：那个字段确实被「读」了，只是读到的结果被前面短路掉。
+	// 回归：TestInevitableAtReplyDisabledDoesNotForce。
+	if (msg.IsAt && r.cfg.Get().Chat.Timing.InevitableAtReply) ||
+		(msg.IsMentioned && r.cfg.Get().Chat.Timing.MentionedBotReply) {
 		r.forcedTrigger = true
-		r.scheduler.Backoff().Reset()
+		// 强制触发保留当前群的轮数欠债。
+		// 对齐参考实现 group/scheduling.py:69-70 的 reset_backoff 空实现：
+		// 1.4.8 里「重置」是空操作，欠债不会因为被 @ 就清零。
+		// 早先这里会 Reset 退避，那套机制已随 idle_backoff.py 一起删除。
 		r.log.Info("检测到 @ 或提及，强制进入 Planner", "msg_id", msg.MessageID)
 	}
 
@@ -548,6 +671,10 @@ func (r *Runtime) onMessage(msg *domain.Message, armDebounce func(float64)) {
 	reason := r.debouncer.Observe(
 		msg.UserID,
 		bareImage, pureEmoji, msg.IsAt,
+		// 群聊与私聊用两张不同的档位表：群里一句话常被拆成几条发、
+		// 或别人插话后本人继续补充，用私聊时长会让机器人「抢话」。
+		// 对齐参考实现 controller.py:67 的 `GROUP_WAIT_PROFILES if is_group`。
+		r.isGroup,
 		float64(msg.ReceivedAt.UnixNano())/1e9,
 		chat.WallNow(),
 		chat.Monotonic(),
@@ -572,18 +699,14 @@ func (r *Runtime) onDebounceFired(armDelay func(float64)) {
 		return
 	}
 
-	now := chat.Monotonic()
-
 	input := gate.Input{
 		PendingCount:      len(r.pending),
 		PendingMessageIDs: messageIDs(r.pending),
-		IsGroup:           r.isGroup,
 		Frequency:         r.effectiveFrequency(),
 		HasForcedTrigger:  r.forcedTrigger,
-		Likelihood:        buildLikelihoodInput(r.pending, r.history, r.botReplies, time.Now()),
-		AverageInterval:   r.averageInterval(),
-		LastExternalAt:    r.lastExternalMonotonic,
-		Now:               now,
+		// DebounceRemaining 恒为 0：能走到这里说明防抖已经到期。
+		// 参考实现是异步定时器，所以要把「还没收齐」作为流水线第一步；
+		// 我们的防抖到期是本函数的触发条件，等价于「已收齐」。
 	}
 
 	outcome := r.scheduler.Schedule(input)
@@ -642,16 +765,16 @@ func (r *Runtime) recordGateEvent(in gate.Input, out gate.Outcome) {
 		IsGroup      bool    `json:"is_group"`
 		Frequency    float64 `json:"frequency"`
 		Forced       bool    `json:"forced_trigger"`
-		AverageGap   float64 `json:"average_interval"`
+		Debt         int     `json:"round_debt"`
 		Action       string  `json:"action"`
 		DeferSeconds float64 `json:"defer_seconds,omitempty"`
 		Detail       string  `json:"detail"`
 	}{
 		PendingCount: in.PendingCount,
-		IsGroup:      in.IsGroup,
+		IsGroup:      r.isGroup,
 		Frequency:    in.Frequency,
 		Forced:       in.HasForcedTrigger,
-		AverageGap:   in.AverageInterval,
+		Debt:         r.scheduler.Budget().Debt(),
 		Action:       gateAction(out),
 		DeferSeconds: out.DeferSeconds,
 		Detail:       out.Detail,
@@ -696,12 +819,109 @@ func gateAction(out gate.Outcome) string {
 
 // onWaitFired 在 wait 到期后继续。
 //
-// wait 的语义是「等一会儿再想想」，所以即使没有新消息也要再进一轮判断 ——
-// 这正是模型主动拖延然后重新评估的机制。如果这里直接返回，
-// wait 就变成了「停止」，和 stop 没区别，机制就废了。
+// wait 的语义是「等一会儿再想想」，所以即使没有新消息也要再进一轮判断。
+//
+// 但 1.4.8 给这一步加了概率闸门：群聊里到期时按当时生效的查看概率
+// 再抽一次签（参考实现 group/scheduling.py:46-50 `accept_wait_timeout`），
+// 未中就结束等待回到空闲。私聊恒为 true（private/scheduling.py 不覆盖
+// 基类默认实现，基类 `accept_wait_timeout` 返回 True）。
+//
+// 这条与 AGENTS.md 第 11 条「wait 到期后必须继续思考」有张力，我们照抄参考：
+// 群聊 talk_value 低时确实可能「等完了也不看」—— 那正是低频群的预期行为。
+// 私聊保持无条件唤醒，所以「wait 退化成停止」的担忧不成立。
+//
+// # 到期回执（参考实现 reasoning_engine.py:1227-1247）
+//
+// 醒来时上下文里必须留下「你刚等完了」的痕迹，否则模型看到的上下文
+// 和 wait 之前一模一样，只能再等一次或直接结束。
+// 回执作为 **tool 消息**回填（tool_name="wait"），所以必须与发起 wait 的
+// assistant tool_calls 配对 —— 那条 assistant 消息已经由 loop 放进 toolTurns，
+// 但工具结果当时被**故意延后**了（HISTORY_DEFERRED_TOOL_RESULT_NAMES），
+// 这里补的就是它。
 func (r *Runtime) onWaitFired(_ func(float64)) {
+	// 欠债期间不许定时唤醒：否则「想太久 → 欠债」会被「等下再看」绕过。
+	// 对齐 group/scheduling.py:37-39 的 allows_timed_wakeup。
+	if !r.scheduler.Budget().AllowsTimedWakeup() {
+		r.log.Info("轮次欠债未清，忽略本次 wait 到期",
+			"session", r.sessionID,
+			"debt", r.scheduler.Budget().Debt(),
+		)
+		return
+	}
+	hasNewMessages := len(r.pending) > 0
+	if !r.scheduler.AcceptWaitTimeout(r.effectiveFrequency()) {
+		r.log.Info("wait 到期未抽中查看概率，结束等待",
+			"session", r.sessionID,
+			"frequency", r.effectiveFrequency(),
+		)
+		// 没抽中也要补回执：参考实现 reasoning_engine.py:876-884 在
+		// 「未抽中」分支里同样 append 了一份 wait_completed，然后才进 stop 态。
+		// 不补的话，那条 assistant tool_calls 会永远缺配对的 tool 消息。
+		r.buildWaitReceipt(hasNewMessages)
+		return
+	}
+	r.buildWaitReceipt(hasNewMessages)
 	r.resumeAfterWait = true
 	r.think()
+}
+
+// buildWaitReceipt 构造等待结束回执并挂起，等下一次请求带上。
+//
+// 内容逐字照抄参考实现的 prompt（planner_wait_completed.prompt）：
+//
+//	[等待结束]
+//	本次等待状态：{"elapsed_seconds":…,"requested_seconds":…,"has_new_messages":…}
+//
+// elapsed_seconds 用真实经过时间（参考实现内部是 round(…, 1)）。
+func (r *Runtime) buildWaitReceipt(hasNewMessages bool) {
+	callID := r.toolState.ConsumeWaitCallID()
+	if strings.TrimSpace(callID) == "" {
+		// 没有调用 ID 时不能补 tool 消息：没有配对的 tool_calls，
+		// 服务端直接 400。这种情况只出现在单测手工构造的状态里。
+		return
+	}
+
+	elapsed := 0.0
+	if !r.waitStartedAt.IsZero() {
+		elapsed = time.Since(r.waitStartedAt).Seconds()
+	}
+
+	// JSON 手拼而不是用 map：参考实现是 `json.dumps({...}, ensure_ascii=False)`
+	// 一个固定顺序的 dict，字段顺序必须是
+	// elapsed_seconds → requested_seconds → has_new_messages。
+	// Go 的 map 序列化虽然也按 key 排序，但排在前面的是 elapsed、然后
+	// has_new_messages、最后 requested_seconds —— 与参考不一致。
+	//
+	// requested_seconds 为 null 表示「未记录时长」，逐字对齐模板里的说明
+	// （planner_wait_completed.prompt 第 3 行）。
+	requestedText := "null"
+	if r.waitRequestedSeconds > 0 {
+		requestedText = strconv.FormatFloat(r.waitRequestedSeconds, 'f', -1, 64)
+	}
+	waitState := fmt.Sprintf(
+		`{"elapsed_seconds": %s, "requested_seconds": %s, "has_new_messages": %t}`,
+		strconv.FormatFloat(roundTo1(elapsed), 'f', -1, 64),
+		requestedText,
+		hasNewMessages,
+	)
+	content := prompt.WaitCompleted(r.prompts, waitState)
+
+	r.pendingWaitReceipt = []llm.Message{{
+		Role:       llm.RoleTool,
+		Content:    content,
+		ToolCallID: callID,
+		Name:       "wait",
+	}}
+	r.waitStartedAt = time.Time{}
+	r.waitRequestedSeconds = 0
+}
+
+// roundTo1 把秒数保留一位小数。
+//
+// 对应参考实现的 `round(elapsed_seconds, 1)`：毫秒精度对模型没有意义，
+// 多几位小数只是噪声。
+func roundTo1(v float64) float64 {
+	return math.Round(v*10) / 10
 }
 
 // think 执行一次完整的思考。
@@ -724,6 +944,21 @@ func (r *Runtime) think() {
 		r.toolState.ClearWait()
 		r.lastBatch = batch
 
+		// 轮次额度与内部轮次上限。
+		//
+		// 对齐参考实现 group/scheduling.py:96-105：
+		// 只在**逻辑回合**变化时重算额度与上限，同一回合内多次进 Planner
+		// 不重置 —— 否则「想太久 → 欠债」永远积不起来，整套机制失效。
+		//
+		// 逻辑回合的判定：这一轮如果带着新消息（batch 非空）或
+		// 刚从 wait 醒来以外的原因进入，就算新回合。这里用一个更朴素的
+		// 等价条件：只要不是同一次 think 循环里的后续迭代，就是新回合一。
+		// 我们的 think 是循环 + return，没有「同回合并发进入」的情况，
+		// 所以每次进 think 都算新回合即可。
+		freq := r.effectiveFrequency()
+		r.scheduler.Budget().StartTurn(freq)
+		r.toolState.maxRounds = r.scheduler.Budget().MaxRounds(freq)
+
 		// 为本轮建立可取消的 context，用于打断。
 		ctx, cancel := context.WithCancel(r.ctx)
 		r.cancel = cancel
@@ -734,15 +969,32 @@ func (r *Runtime) think() {
 		// batch 为空时 history 就是全部上下文。
 		history := r.historyBefore(batch)
 
+		// 本轮要带上的 wait 到期回执（如果有）。
+		//
+		// 取走并清空：回执只能补一次，补两次会在上下文里出现
+		// 两条指向同一 tool_call 的 tool 消息。
+		receipt := r.pendingWaitReceipt
+		r.pendingWaitReceipt = nil
+
 		in := TurnInput{
-			SessionID:  r.sessionID,
-			IsGroup:    r.isGroup,
-			GroupID:    r.key.TargetID,
-			Messages:   batch,
-			History:    history,
-			BotReplies: r.botReplies,
-			Now:        time.Now(),
+			SessionID:   r.sessionID,
+			IsGroup:     r.isGroup,
+			GroupID:     r.key.TargetID,
+			Messages:    batch,
+			History:     history,
+			BotReplies:  r.botReplies,
+			Now:         time.Now(),
+			Summary:     r.summaryText,
+			ToolTurns:   r.toolTurns,
+			WaitReceipt: receipt,
+			AliasMap:    aliasMapForMessages(r.sentHistoryForAlias(batch)),
 		}
+
+		// 记下 wait 的起点与原始秒数：到期回执要算真实 elapsed_seconds。
+		// 起点在「真的 arm 了定时器」那一刻记录（见下面的 CycleEndWaitTool 分支），
+		// 不在这里记 —— think 跑到这里时可能还要再循环几轮，先把时间记下来
+		// 会让 elapsed_seconds 比真实值大出这几轮的耗时。
+		_ = r.waitStartedAt
 
 		result, err := r.loop.RunTurn(ctx, in, r, r.toolState)
 		cancel()
@@ -754,9 +1006,15 @@ func (r *Runtime) think() {
 
 		if err != nil {
 			r.log.Error("思考失败", "session", r.sessionID, "err", err)
-			r.scheduler.Backoff().RecordCycleResult(CycleEndError, r.isGroup, chat.Monotonic())
 			return
 		}
+
+		// 本轮的工具段落并进持久上下文。
+		//
+		// 对应参考实现 reasoning_engine.py:1735-1746：工具结果写进 `_chat_history`，
+		// 下一批请求就能看到「上一轮查到什么」。只在内存里（可能带 base64 图片，
+		// 绝不能进 DB —— AGENTS 第 24 条）。
+		r.mergeToolTurns(result.ToolTurns)
 
 		r.log.Info("思考结束",
 			"session", r.sessionID,
@@ -764,28 +1022,58 @@ func (r *Runtime) think() {
 			"rounds", result.Rounds,
 		)
 
-		// 交给空闲退避累计。这是很容易漏的一环。
-		r.scheduler.Backoff().RecordCycleResult(result.End.Reason, r.isGroup, chat.Monotonic())
+		// 记下这次请求的输入 token 数，供 token 模式的裁切判断。
+		// 只在有值时才覆盖：模型没返回 usage 时保持上一次的读数，
+		// 否则会被 0 覆盖成「上下文很空」，裁切永远不触发。
+		if result.LastPromptTokens > 0 {
+			r.lastPromptTokens = result.LastPromptTokens
+		}
+
+		// 轮次记账：一次有效 Planner 运行可能让本回合超额度，产出欠债。
+		//
+		// 对齐参考实现 reasoning_engine.py:971-974 的口径：
+		// 只有「有响应、没被中断、不是因为出错退出」的那次才计轮。
+		// 把出错/打断也计进去会让低频群无端积累欠债，
+		// 表现是「明明没想几次却越来越不爱说话」。
+		if result.End.Reason != CycleEndError && !result.Interrupted {
+			r.scheduler.Budget().RecordRun()
+		}
 
 		switch result.End.Reason {
 		case CycleEndWaitTool:
-			requested, seconds, _ := r.toolState.WaitState()
+			requested, seconds, reason := r.toolState.WaitState()
 			if !requested {
 				return
 			}
-			if r.toolState.ConsecutiveWaits() >= r.cfg.Get().Chat.Timing.MaxConsecutiveWaitCount {
-				r.log.Info("连续 wait 达到上限，进入休息", "session", r.sessionID)
-				r.toolState.ResetWaits()
-				r.scheduler.Backoff().RecordCycleResult(CycleEndWaitRest, r.isGroup, chat.Monotonic())
-				return
-			}
-			// 把秒数交给主循环去设定时器，然后退出本层。
+			// 连续 wait 不设上限、不强制休息。
+			//
+			// 参考实现 runtime.py:1685 的注释写得很直接：
+			// 「增加连续等待计数，但绝不强制停止」。
+			// 1.4.8 的做法是「连续三次之后在 Planner 请求尾部追加提醒」
+			// （mode_policy.py:21 build_consecutive_wait_reminders），
+			// 让模型自己决定延长等待或结束本轮。
+			//
+			// 我们早期是自己加了个 max_consecutive_wait_count 配置项、
+			// 到了就强制休息并退出，那是自作聪明：模型明明还在等一个
+			// 有价值的目标（比如等对方补全一句话），被我们硬掐断了。
+			// 这个配置项已删除，改由提示词引导。
+			//
+			// reason 可能是 "reply:wait"（reply 的 after_reply=wait 带秒数）：
+			// 两条路径共用同一个出口，参考实现也是这么映射的
+			// （reasoning_engine.py:796-799 的 reply:wait → tool_pause:wait）。
+			_ = reason
+			// 记下等待起点与原始秒数：到期回执里要用它们算
+			// elapsed_seconds / requested_seconds（参考实现 reasoning_engine.py:1238-1242）。
+			r.waitStartedAt = time.Now()
+			r.waitRequestedSeconds = seconds
 			r.armWaitFromThink(seconds)
 			return
 
 		case CycleEndReplied:
 			r.toolState.ResetWaits()
-			r.scheduler.RecordReply(chat.Monotonic())
+			// 群聊的 record_reply 在参考实现里是空实现
+			// （group/scheduling.py:63-64「查看概率不再根据实际回复次数调整」），
+			// 私聊同理（private/scheduling.py:17-18）。所以这里不需要记账。
 			// 回复后如果恰好又攒了新消息，继续处理。
 			if len(r.pending) == 0 {
 				return
@@ -805,6 +1093,92 @@ func (r *Runtime) think() {
 	}
 }
 
+// toolTurnsMaxMessages 是 toolTurns 的条数上限。
+//
+// 一条工具轮次 = 1 条 assistant(tool_calls) + N 条 tool 结果，
+// 一次思考最多 16 轮（DefaultMaxInternalRounds）。留两倍余量
+// （一轮通常 1 个工具，加上 reply/wait 也会占位），
+// 目的是防止长跑会话把上下文全部让给工具结果。
+//
+// 参考实现的 `_chat_history` 没有显式上限，但它靠 count_in_context=False
+// 让工具结果不占窗口条数；我们的 trimHistory 也不数它们，
+// 所以这里只需要一个防无限增长的硬上限。
+const toolTurnsMaxMessages = 64
+
+// mergeToolTurns 把本轮产生的工具段落并入持久上下文。
+//
+// 三条规则：
+//  1. **成对保留**：assistant(tool_calls) 与其后的 tool 结果是一个协议原子段。
+//     截断时只能按「以 assistant 开头」的边界切，否则会留下孤儿 tool 消息，
+//     服务端直接 400（参考实现为此专门写了 normalize_tool_call_result_pairs）。
+//  2. 只保留最近 toolTurnsMaxMessages 条。
+//  3. 不写库：可能带 base64 图片（AGENTS 第 24 条），重启即丢是有意的。
+func (r *Runtime) mergeToolTurns(turns []llm.Message) {
+	if len(turns) == 0 {
+		return
+	}
+	r.toolTurns = append(r.toolTurns, turns...)
+	if len(r.toolTurns) <= toolTurnsMaxMessages {
+		return
+	}
+
+	// 从尾部往回数够上限，再往前找到最近的 assistant 边界。
+	start := len(r.toolTurns) - toolTurnsMaxMessages
+	for start < len(r.toolTurns) && r.toolTurns[start].Role != llm.RoleAssistant {
+		start++
+	}
+	if start >= len(r.toolTurns) {
+		// 找不到边界（理论上不可能）时整体清空：
+		// 留一段没有 assistant 打头的工具段落必然导致服务端 400。
+		r.toolTurns = nil
+		return
+	}
+	r.toolTurns = append([]llm.Message(nil), r.toolTurns[start:]...)
+}
+
+// sentHistoryForAlias 返回本次请求实际发送给模型的那些消息。
+//
+// 别名的映射**只按它建**：不能全库建，否则模型编造一个短 ID
+// 也可能被换成一个它没见过的消息（参考实现 runtime.py:1126-1132
+// 同样是按当前 `_chat_history` 建）。
+func (r *Runtime) sentHistoryForAlias(batch []*domain.Message) []*domain.Message {
+	out := make([]*domain.Message, 0, len(r.history)+len(batch))
+	out = append(out, r.history...)
+	out = append(out, batch...)
+	return out
+}
+
+// summaryOutcome 是摘要 goroutine 交回 run 协程的结果。
+type summaryOutcome struct {
+	text string
+	at   time.Time
+}
+
+// applySummaryOutcome 把摘要结果存成常驻参考。
+//
+// 只保留最新一条（参考实现也是单条滚动状态 ContextSummaryMessage）。
+// 拿到结果之后如果还有排队的消息，立刻再跑一批。
+func (r *Runtime) applySummaryOutcome(out summaryOutcome) {
+	if s := strings.TrimSpace(out.text); s != "" {
+		r.summaryText = s
+		r.summaryAt = out.at
+		r.log.Info("聊天回想已注入上下文",
+			"session", r.sessionID,
+			"chars", len([]rune(s)),
+		)
+	}
+	// 当前这把跑完了，放行排队的那批。
+	r.summaryMu.Lock()
+	r.summarizing = false
+	pending := r.pendingSummary
+	r.pendingSummary = nil
+	r.summaryMu.Unlock()
+
+	if len(pending) > 0 {
+		r.startSummary(pending)
+	}
+}
+
 // armWaitFromThink 在思考返回后安排 wait 定时器。
 //
 // 因为定时器变量在 run() 的闭包里，这里通过向 inbox 之外的方式传递不合适，
@@ -820,13 +1194,6 @@ func (r *Runtime) armWaitFromThink(seconds float64) {
 // waitRequest 用于把 wait 秒数从 think 传回 run。
 // 有缓冲，避免阻塞。
 
-// History 返回当前上下文，供工具读取。
-func (r *Runtime) History() []*domain.Message {
-	out := make([]*domain.Message, len(r.history))
-	copy(out, r.history)
-	return out
-}
-
 // historyBefore 返回本批消息之前的上下文。
 func (r *Runtime) historyBefore(batch []*domain.Message) []*domain.Message {
 	if len(r.history) <= len(batch) {
@@ -835,17 +1202,68 @@ func (r *Runtime) historyBefore(batch []*domain.Message) []*domain.Message {
 	return r.history[:len(r.history)-len(batch)]
 }
 
+// 上下文裁切的保留常量。
+//
+// 逐字对齐参考实现 refs/MaiBot/src/maisaka/context/post_processor.py:16-17：
+//
+//	TRIM_TARGET_RATIO = 0.2
+//	MIN_RETAINED_CHAT_MESSAGES = 5
+//
+// 这两个数字的分工：`MIN_RETAINED_CHAT_MESSAGES` 是**下限保护** ——
+// 无论上限多小、无论裁得多狠，最近 5 条必须留着。没有它的话，
+// 上限设成 3 条时裁完只剩 0~1 条，模型看不见当前在聊什么，
+// 表现是「答非所问」而日志里一切正常。
+//
+// `TRIM_TARGET_RATIO` 是**裁到多少**：不是裁到上限，而是裁到上限的 20%。
+// 裁到刚好等于上限的做法会导致「每来一条消息就裁一次」——
+// 每次裁切都要重算摘要、都让缓存失效。一次裁狠一点、然后攒一段时间，
+// 是更省的做法。
+const (
+	trimTargetRatio         = 0.2
+	minRetainedChatMessages = 5
+)
+
 // trimHistory 裁剪上下文到配置上限。
 //
 // 裁掉的消息不能白白丢掉 —— 它们正是「聊天回想」的原料。
 // 参考实现在同一个位置触发 mid_term memory 构建（裁切时把被丢掉的那段压缩成回想），
 // 这里保持一致：裁得够多就丢一个后台任务去摘要，不阻塞消息处理。
+//
+// 触发条件有两套（对齐 post_processor.py:57-60）：
+//   - 条数模式：剩余条数 >= 配置条数上限
+//   - token 模式：上一轮模型返回的 prompt_tokens >= 配置 token 上限
+//
+// 裁切目标统一是 `max(5, base * 0.2)`（post_processor.py:62-63）。
 func (r *Runtime) trimHistory() {
 	limit := r.cfg.Get().SessionContextSize(r.isGroup)
-	if limit <= 0 || len(r.history) <= limit {
+	if limit <= 0 {
 		return
 	}
-	excess := len(r.history) - limit
+
+	// 决定「够不够裁」以及「按哪个基数算目标」。
+	base := limit
+	shouldTrim := len(r.history) >= limit
+	if tokens := r.cfg.Get().MaxContextTokens(r.isGroup); tokens > 0 {
+		// token 模式下，条数不再是触发器；基数换成当前剩余条数。
+		// 对齐 post_processor.py:58-62 的
+		// `retained_base = remaining_context_count if max_context_tokens is not None`。
+		shouldTrim = r.lastPromptTokens >= tokens
+		base = len(r.history)
+	}
+	if !shouldTrim || len(r.history) <= minRetainedChatMessages {
+		return
+	}
+
+	target := int(float64(base) * trimTargetRatio)
+	if target < minRetainedChatMessages {
+		target = minRetainedChatMessages
+	}
+	// 目标不能比现在多，否则「裁」会变成「不裁」。
+	if target >= len(r.history) {
+		return
+	}
+
+	excess := len(r.history) - target
 	removed := r.history[:excess]
 	r.history = r.history[excess:]
 
@@ -855,7 +1273,7 @@ func (r *Runtime) trimHistory() {
 	// （ContextTrimCard，maisaka-monitor.tsx:2166），
 	// 因为它意味着「模型从这一刻起看不到更早的内容了」——
 	// 排查「机器人怎么忘了刚才说的」时，这是唯一线索。
-	r.recordTrimEvent(len(removed), limit)
+	r.recordTrimEvent(len(removed), target)
 
 	r.queueSummary(removed)
 }
@@ -890,6 +1308,13 @@ func (r *Runtime) recordTrimEvent(removed, keep int) {
 //
 // 节流：同一会话最多同时跑一个摘要任务。
 // 历史一下子裁掉一大批时，逐条触发会瞬间打出去几十个请求。
+//
+// # 以前这里是「忙就直接丢」
+//
+// 旧代码是 `if r.summarizing { return }` —— 被裁掉的那批既进不了摘要、
+// 也已经从 history 里删了，**永久消失**。现在改成排队合并：
+// 把待摘要消息 append 到 pendingSummary，当前这把跑完再跑一批。
+// 参考实现的压缩也是一批一批做的，不会因为上一批没完就丢掉新材料。
 func (r *Runtime) queueSummary(removed []*domain.Message) {
 	if r.summarizer == nil || len(removed) == 0 {
 		return
@@ -907,59 +1332,93 @@ func (r *Runtime) queueSummary(removed []*domain.Message) {
 
 	r.summaryMu.Lock()
 	if r.summarizing {
+		// 排队而不是丢弃。合并成一批跑：分多次请求既慢又更贵，
+		// 而它们本来就是「同一段被裁掉的历史」。
+		r.pendingSummary = append(r.pendingSummary, batch...)
 		r.summaryMu.Unlock()
+		r.log.Debug("摘要任务进行中，本批排队合并",
+			"session", r.sessionID,
+			"queued", len(r.pendingSummary),
+		)
 		return
 	}
 	r.summarizing = true
 	r.summaryMu.Unlock()
 
+	r.startSummary(batch)
+}
+
+// startSummary 起一个摘要 goroutine。
+//
+// 调用方负责在调用前把 r.summarizing 置 true（或由 applySummaryOutcome 放行后调用）。
+// 结果通过 summaryResult 通道交回 run 协程，绝不跨协程直接写字段
+// （AGENTS 第 68 条那类问题：裸字段跨协程写只有 -race 看得到）。
+func (r *Runtime) startSummary(batch []*domain.Message) {
+	if len(batch) == 0 {
+		r.summaryMu.Lock()
+		r.summarizing = false
+		r.summaryMu.Unlock()
+		return
+	}
+
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		defer func() {
-			r.summaryMu.Lock()
-			r.summarizing = false
-			r.summaryMu.Unlock()
-		}()
 
 		ctx, cancel := context.WithTimeout(r.ctx, 120*time.Second)
 		defer cancel()
 
-		if _, err := r.summarizer.Summarize(ctx, r.sessionID, r.key.TargetID, batch); err != nil {
+		summary, err := r.summarizer.Summarize(ctx, r.sessionID, r.key.TargetID, batch)
+		if err != nil {
 			r.log.Warn("生成聊天回想失败", "session", r.sessionID, "err", err)
+			// 失败也要放行排队：否则闸门永远关着，之后每批都只能排队，
+			// 内存里 pendingSummary 会无限涨。
+			r.postSummaryOutcome(summaryOutcome{})
+			return
 		}
+		if summary == nil {
+			r.postSummaryOutcome(summaryOutcome{})
+			return
+		}
+		r.postSummaryOutcome(summaryOutcome{text: summary.Summary, at: time.Now()})
 	}()
 }
 
-// pruneIntervals 只保留最近 30 分钟的间隔样本。
-func (r *Runtime) pruneIntervals(now float64) {
-	const window = 1800.0
-	cut := now - window
-	i := 0
-	for i < len(r.recentIntervals) && r.recentIntervals[i].at < cut {
-		i++
+// postSummaryOutcome 把结果交给 run 协程。
+//
+// 用阻塞式发送而不是 select+default：通道有缓冲（4），
+// 且 run 协程每轮 select 都会收；丢掉一次结果会让「摘要完成」
+// 这个信号彻底丢失，排队的那批就永远等不到放行。
+// ctx 结束时也要能退出，所以带 ctx.Done。
+func (r *Runtime) postSummaryOutcome(out summaryOutcome) {
+	select {
+	case r.summaryResult <- out:
+	case <-r.ctx.Done():
 	}
-	r.recentIntervals = r.recentIntervals[i:]
-}
-
-// averageInterval 返回最近外部消息的平均间隔秒数。
-func (r *Runtime) averageInterval() float64 {
-	if len(r.recentIntervals) < 2 {
-		return 0
-	}
-	first := r.recentIntervals[0].at
-	last := r.recentIntervals[len(r.recentIntervals)-1].at
-	span := last - first
-	if span <= 0 {
-		return 0
-	}
-	return span / float64(len(r.recentIntervals)-1)
 }
 
 // effectiveFrequency 返回当前会话生效的回复频率。
+//
+// 私聊暂停时返回 0（= 静默消费）。
+//
+// 为什么不直接 return 0 而是走「频率 0」这条路：
+// 门控里「频率 <= 0」的含义就是**静默消费** —— 消息进历史但不触发思考，
+// 那正是「只接收消息并维护历史」的语义（参考 official_configs.py:676-680）。
+// 另建一条「暂停」分支会让「暂停」与「静默」出现两套代码路径，
+// 而它们的差别只有日志文案。
+//
+// 为什么 paused 优先于 private_talk_value：
+// 1.4.8 已删掉 private_talk_value，paused 才是新版界面上能改的那个开关。
+// 两者并存时以新版语义为准（private_talk_value 保留只是为了不破坏旧配置）。
 func (r *Runtime) effectiveFrequency() float64 {
-	return r.cfg.Get().TalkValue(r.isGroup)
+	// 走 TalkValueFor（带 platform + targetID）而不是 TalkValue：
+	// 只有它才能匹配动态发言规则组（「这个群晚上少说话」这类配置）。
+	// 用无上下文的简化版会让规则表配了却永远不生效 —— 那是第 50 条
+	// 那类「改完没反应」的配置陷阱。
+	return r.cfg.Get().TalkValueFor("qq", r.key.TargetID, r.isGroup, time.Now())
 }
+
+
 
 // messageShape 返回消息的「形状」，供防抖逻辑使用。
 //
@@ -1056,14 +1515,28 @@ func (r *Runtime) Conversation() []llm.Message {
 }
 
 // Wait 请求等待。
+//
+// 连续 wait 不设上限：参考实现 runtime.py:1685 的注释明确写着
+// 「增加连续等待计数，但绝不强制停止」，到了 3 次之后靠提示词引导
+// （mode_policy.py:21 build_consecutive_wait_reminders），不靠代码掐断。
+// 早期这里有个 MaxConsecutiveWaitCount 上限，已连同配置项一起删除。
 func (r *Runtime) Wait(seconds float64, reason string) error {
-	if r.toolState.ConsecutiveWaits() >= r.cfg.Get().Chat.Timing.MaxConsecutiveWaitCount {
-		return fmt.Errorf("连续 wait 已达上限")
-	}
 	r.toolState.waitRequested = true
 	r.toolState.waitSeconds = seconds
 	r.toolState.waitReason = reason
 	return nil
+}
+
+// ConsecutiveWaits 返回当前已连续 wait 的次数（不含本次）。
+//
+// wait 工具要用它拼回执里的「连续 wait 次数：N。」（参考实现
+// wait.py:73 的 consecutive_wait_count）。计数住在 State 里，
+// 工具自己存一份会与循环里的计数各数各的。
+func (r *Runtime) ConsecutiveWaits() int {
+	if r.toolState == nil {
+		return 0
+	}
+	return r.toolState.ConsecutiveWaits()
 }
 
 // Stop 结束本轮思考。
@@ -1083,6 +1556,17 @@ func (r *Runtime) Stop(reason string) {
 //	后续各条：正文分段，不重复 @ 也不重复引用
 //	最后：图片、表情包各自单独一条（平台限制：一条消息只能一种内容）
 func (r *Runtime) Reply(req tool.ReplyRequest) (tool.ReplyOutcome, error) {
+	// 目标消息校验必须在**生成正文之前**做（参考实现 reply.py:559-572）：
+	//   - 查不到就硬失败，并把 msg_id 回给模型，让它自己改
+	//   - 静默继续的后果是「回复挂到了错误的目标上」，且日志里一句异常都没有
+	//
+	// msg_id 为空是合法的（1.4.8 允许「向当前会话主动发言」，reply.py:153-156）。
+	targetID := strings.TrimSpace(req.MsgID)
+	if targetID != "" && r.findMessageByID(targetID) == nil {
+		return tool.ReplyOutcome{}, fmt.Errorf("%w，msg_id=%s",
+			tool.ErrTargetMessageNotFound, toDisplayMessageID(targetID))
+	}
+
 	ctx, cancel := context.WithTimeout(r.ctx, 90*time.Second)
 	defer cancel()
 
@@ -1115,18 +1599,11 @@ func (r *Runtime) Reply(req tool.ReplyRequest) (tool.ReplyOutcome, error) {
 		return tool.ReplyOutcome{}, err
 	}
 
-	// 分割成多条。
-	chunks := chat.SplitResponse(text, chat.SplitConfig{
-		Enable:         r.cfg.Get().Response.EnableSplit,
-		MaxLength:      r.cfg.Get().Response.MaxLength,
-		MaxSentenceNum: r.cfg.Get().Response.MaxSentenceNum,
-		MaxSplitNum:    r.cfg.Get().Response.MaxSplitNum,
-	})
+	// 分割成多条。参数映射（含唯一一处语义取反）在 splitConfigFrom 里。
+	chunks := chat.SplitResponse(text, splitConfigFrom(r.cfg.Get()))
 	if len(chunks) == 0 {
 		return tool.ReplyOutcome{}, fmt.Errorf("回复内容为空")
 	}
-
-	// 引用只在第一条上抽一次，后续分段沿用同一个判定结果。
 	// 参考实现就是这么做的：`_resolve_reply_quote` 只对首段正文抽样。
 	//
 	// 注意 quote 与 passiveTo 是两件不同的事：
@@ -1184,7 +1661,7 @@ func (r *Runtime) Reply(req tool.ReplyRequest) (tool.ReplyOutcome, error) {
 	}
 
 	// 图片：每条单独发，各自占一个被动回复序号。
-	imgIDs, err := r.sendAttachedImages(ctx, req.AttachPics)
+	imgIDs, err := r.sendAttachedImages(ctx, req.MsgID, req.AttachPics)
 	allIDs = append(allIDs, imgIDs...)
 	if err != nil {
 		// 正文已经发出去了，附件失败不该让上层以为整条回复失败。
@@ -1207,7 +1684,7 @@ func (r *Runtime) Reply(req tool.ReplyRequest) (tool.ReplyOutcome, error) {
 	// 失败只记日志 —— 正文已经发出去了。
 	if emo := strings.TrimSpace(req.AttachEmoji); emo != "" {
 		if ref, ok := r.PickEmoji(emo); ok {
-			if ids, eerr := r.SendEmoji(ref); eerr == nil {
+			if ids, eerr := r.sendEmojiWithAnchor(ref, req.MsgID); eerr == nil {
 				allIDs = append(allIDs, ids...)
 			} else {
 				r.log.Warn("附带表情包发送失败", "session", r.sessionID, "err", eerr)
@@ -1344,9 +1821,6 @@ func (r *Runtime) buildExpressionHabits() string {
 }
 
 // buildAtSegments 把 attach_at 的 msg_id 列表解析成 at 段。
-//
-// 无法解析的目标直接跳过而不是报错：@ 只是锦上添花，
-// 不应该因为模型填错一个 msg_id 就让整条回复发不出去。
 func (r *Runtime) buildAtSegments(msgIDs []string) []domain.Segment {
 	if len(msgIDs) == 0 {
 		return nil
@@ -1380,7 +1854,16 @@ func (r *Runtime) buildAtSegments(msgIDs []string) []domain.Segment {
 //
 // 图片来源是上下文消息里的 image/emoji 段：解析出二进制后重新上传发送。
 // 参考实现对应的入口是 resolve_context_image。
-func (r *Runtime) sendAttachedImages(ctx context.Context, pics []tool.AttachPic) ([]string, error) {
+//
+// passiveTo 必须透传本轮触发的入站消息 ID（参考实现 reply.py:879 给
+// 附加图片传 `reply_message=target_message`）：
+//
+//   - 传空串时被动额度用不上，只能按**主动消息**发。
+//     这是纯损失 —— 被动额度有限额但免费，主动消息是另一套配额，
+//     不该因为「附件是后发的一条」就把主动配额烧掉。
+//   - 更糟的是它**不会报错**：消息照样发出去，只是配额口径悄悄错了。
+//     早期版本这里传的就是空串，属于「按 1.3.x 旧语义写的、1.4.8 已废除」。
+func (r *Runtime) sendAttachedImages(ctx context.Context, passiveTo string, pics []tool.AttachPic) ([]string, error) {
 	if len(pics) == 0 {
 		return nil, nil
 	}
@@ -1406,7 +1889,7 @@ func (r *Runtime) sendAttachedImages(ctx context.Context, pics []tool.AttachPic)
 			Binary: binary,
 			URL:    pic.MsgID,
 		}}
-		sent, err := r.sender.SendSegments(ctx, r.scene(), r.targetID, segments, "", domain.Reference{})
+		sent, err := r.sender.SendSegments(ctx, r.scene(), r.targetID, segments, passiveTo, domain.Reference{})
 		if err != nil {
 			lastErr = err
 			continue
@@ -1450,4 +1933,65 @@ func (r *Runtime) scene() string {
 		return "group"
 	}
 	return "private"
+}
+// splitConfigFrom 把配置转成分割参数。
+//
+// 单独抽成函数是为了能被测试直接覆盖：这里藏着唯一一处
+// **语义取反**（参考的 `remove_bracket_content` 默认 true = 剥离，
+// 而 `chat.SplitConfig.KeepBracketContent` 的零值必须表示「保留」）。
+//
+// 取反写漏或接错字段的症状是「界面上能开关、行为一点不变」，
+// 而 tools/cfgaudit 查不出来 —— 那个字段确实被读取了。
+func splitConfigFrom(cfg *config.Config) chat.SplitConfig {
+	return chat.SplitConfig{
+		Enable:            cfg.Response.EnableSplit,
+		MaxLength:         cfg.Response.MaxLength,
+		MaxSentenceNum:    cfg.Response.MaxSentenceNum,
+		MaxSplitNum:       cfg.Response.MaxSplitNum,
+		ProtectKaomoji:    cfg.Response.ProtectKaomoji,
+		OverflowReturnAll: cfg.Response.OverflowReturnAll,
+		KeepBracketContent: !cfg.Response.RemoveBracketContent,
+		Nickname:          cfg.Bot.Nickname,
+	}
+}
+
+// SessionName 返回当前会话的显示名（可能为空）。
+//
+// 日程工具用它把「在哪个群建的」记下来（参考 schedule.py:130-133
+// 的 `chat_manager.get_session_name`），到期时日志与回执里能看出是哪。
+func (r *Runtime) SessionName() string {
+	if r.store == nil || r.sessionID == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 2*time.Second)
+	defer cancel()
+	sess, err := r.store.Sessions().Get(ctx, r.sessionID)
+	if err != nil || sess == nil {
+		return ""
+	}
+	return sess.DisplayName
+}
+
+// FindSourceMessage 按 msg_id 在当前上下文里反查消息，返回发言人。
+//
+// 日程工具的 `trigger_message_ids` 用它把「发起人」记成真实的
+// user_id + 显示名，而不是信任模型给的 user_id
+// （参考 schedule.py:110-126 的 `find_source_message_by_id`）。
+//
+// 先查 history（含本批），再查 botReplies 之外的历史 —— 不查库：
+// 这个函数在工具执行路径上，而查库要连 SQLite；上下文里的消息
+// 已经够覆盖「用户刚发的那条」这个实际用法。
+func (r *Runtime) FindSourceMessage(msgID string) (string, string, bool) {
+	msg := r.findMessageByID(msgID)
+	if msg == nil || msg.UserID == "" {
+		return "", "", false
+	}
+	name := msg.UserCardName
+	if name == "" {
+		name = msg.UserName
+	}
+	if name == "" {
+		name = msg.UserID
+	}
+	return msg.UserID, name, true
 }

@@ -3,9 +3,12 @@ package agent
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/ohmyqqbot/oh-my-qqbot/internal/chat"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/config"
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/domain"
@@ -273,23 +276,6 @@ func (r *Runtime) embeddingModelInfo() (string, int, error) {
 	return m.ModelIdentifier, dim, nil
 }
 
-// dedupeSummaries 按 ID 去重，保持原顺序。
-func dedupeSummaries(in []*store.MemorySummary) []*store.MemorySummary {
-	seen := make(map[int64]struct{}, len(in))
-	out := make([]*store.MemorySummary, 0, len(in))
-	for _, s := range in {
-		if s == nil {
-			continue
-		}
-		if _, dup := seen[s.ID]; dup {
-			continue
-		}
-		seen[s.ID] = struct{}{}
-		out = append(out, s)
-	}
-	return out
-}
-
 // filterByPerson 只保留提到某人的记忆。
 func filterByPerson(hits []*store.MemorySummary, name string) []*store.MemorySummary {
 	out := make([]*store.MemorySummary, 0, len(hits))
@@ -339,31 +325,153 @@ func (r *Runtime) PersonProfile(userID string) string {
 		return ""
 	}
 	if max := r.cfg.Get().Memory.ProfileMaxChars; max > 0 {
-		text = truncateRunes(text, max)
+		text = chat.TruncateMessageWith(text, max, "...")
 	}
 	return text
 }
 
-// truncateRunes 按 rune 截断，不切断 UTF-8。
+// LookupPersonProfile 按人物 ID 或名字查一份画像。
 //
-// 这个约束踩过坑：按 byte 截断汉字会产出非法 UTF-8，
-// 整个 JSON 请求都发不出去（见 AGENTS.md 第 21 条）。
-func truncateRunes(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
+// 对应参考实现 builtin_tool/query_person_profile.py:89-152 的
+// `memory_service.profile_admin(action="query", ...)`：
+// person_id 明确给出时按 ID 查，否则按名字/关键词查。
+//
+// 与 PersonProfile 的区别：那个只认 userID 且用于**自动注入**；
+// 这个允许按名字查，供模型主动调用 —— 模型看不到 openid，
+// 它只知道「小红」这样的称呼。
+//
+// 名字反查用的是 ListProfiles 的摘要列表：我们的画像表没有全文检索，
+// 而画像数量是人数量级（几十到几百），按名字子串匹配足够了。
+// 顺序优先「本会话」的画像 —— 群里认识的人，在私聊里可能还没画像。
+func (r *Runtime) LookupPersonProfile(personID, personName string, limit int) (tool.PersonProfileRef, bool) {
+	if r.store == nil || !r.cfg.Get().Memory.Enabled || !r.cfg.Get().Memory.ProfileEnabled {
+		return tool.PersonProfileRef{}, false
 	}
-	return string(runes[:max]) + "..."
+	if limit <= 0 {
+		limit = tool.PersonProfileLimitDefault
+	}
+
+	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+	defer cancel()
+
+	// 路径一：给了 ID 就直接查（最准，也最快）。
+	if id := strings.TrimSpace(personID); id != "" {
+		got, err := r.store.Memory().GetProfile(ctx, r.key.Platform, id, r.sessionID)
+		if err != nil {
+			r.log.Warn("按 ID 查人物画像失败", "user", id, "err", err)
+		}
+		if got != nil {
+			return toProfileRef(got), true
+		}
+		// ID 查不到时**继续按名字查**：模型可能把显示名填进了 person_id。
+		// 参考实现在这种情况直接失败，但它那边 ID 与名字是两套稳定标识，
+		// 我们只有 openid，宽容一次比白跑一轮好。
+		if strings.TrimSpace(personName) == "" {
+			personName = id
+		}
+	}
+
+	// 路径二：按名字/关键词匹配。
+	name := strings.TrimSpace(personName)
+	if name == "" {
+		return tool.PersonProfileRef{}, false
+	}
+
+	items, err := r.store.Memory().ListProfiles(ctx, "", limit)
+	if err != nil {
+		r.log.Warn("列出人物画像失败", "err", err)
+		return tool.PersonProfileRef{}, false
+	}
+
+	// 优先级：本会话 > 显示名完全等于 > 显示名包含 > 画像正文包含。
+	// 同分时保留先出现的（ListProfiles 已按 updated_at 倒序）。
+	var (
+		best     *store.PersonProfile
+		bestRank = 100
+	)
+	for _, p := range items {
+		if p == nil {
+			continue
+		}
+		rank := -1
+		switch {
+		case strings.EqualFold(strings.TrimSpace(p.DisplayName), name):
+			rank = 0
+			if p.SessionID == r.sessionID {
+				rank = -2
+			}
+		case strings.Contains(strings.TrimSpace(p.DisplayName), name):
+			rank = 1
+			if p.SessionID == r.sessionID {
+				rank = -1
+			}
+		case strings.Contains(p.ProfileText, name):
+			rank = 2
+		}
+		if rank >= 0 && rank < bestRank {
+			best = p
+			bestRank = rank
+			if rank == -2 {
+				break
+			}
+		}
+	}
+	if best == nil {
+		return tool.PersonProfileRef{}, false
+	}
+	return toProfileRef(best), true
 }
 
-// PickEmoji 按情绪描述选一个表情包。
+// toProfileRef 把 store 的画像转成工具层结构。
+func toProfileRef(p *store.PersonProfile) tool.PersonProfileRef {
+	return tool.PersonProfileRef{
+		UserID:      p.UserID,
+		DisplayName: strings.TrimSpace(p.DisplayName),
+		ProfileText: p.ProfileText,
+	}
+}
 //
 // emotion 为空时退化为「随机取一个」，用于 show_emoji_list 这类探索场景。
+//
+// 选图逻辑在 internal/emoji（语义匹配 + 最近使用冷却，对齐
+// refs/MaiBot/src/emoji_system/semantic_match.py）。这里只做三件事：
+// 拿装配进来的能力、把返回值转成 tool.EmojiRef、旧路径兜底。
+//
+// 关于下面那条旧路径为什么留着（不是忘了删）：
+//
+//	兼容性。emojiPicker 为 nil 有两种合法来源 —— mock harness 不装配
+//	表情包管理器、以及部署里 emoji 开关关闭。这两种情况下工具可能仍然
+//	被注册（harness 按配置注册，与 app.go 同构），此时必须有一条能跑的
+//	路径，否则表情包功能会因为「没装配」而整体消失，
+//	表现为「以前随机发还能发，现在什么都不发了」。
+//	旧路径就是改造前的那套「FTS 检索 + 随机兜底」，行为与本次改造前一致。
+//
+// 旧路径没有冷却窗口 —— 它本身就是「会连发同一张」的那个版本。
+// 要走新逻辑就必须装配 emoji.Manager（app.go 已经在 Emoji.Enabled 时装配）。
 func (r *Runtime) PickEmoji(emotion string) (tool.EmojiRef, bool) {
 	if r.store == nil || !r.cfg.Get().Emoji.Enabled {
 		return tool.EmojiRef{}, false
 	}
 
+	if r.emojiPicker != nil {
+		ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+		defer cancel()
+
+		hash, path, desc, ok := r.emojiPicker.PickEmoji(ctx, emotion)
+		if ok {
+			return tool.EmojiRef{Hash: hash, Path: path, Description: desc}, true
+		}
+		return tool.EmojiRef{}, false
+	}
+
+	return r.legacyPickEmoji(emotion)
+}
+
+// legacyPickEmoji 是改造前的选图路径：FTS 检索，没命中就随机。
+//
+// 只在没有装配 emoji.Manager 时使用（见 PickEmoji 的注释）。
+// 它没有语义匹配也没有冷却，保留它是为了「装配缺失时不至于功能消失」。
+func (r *Runtime) legacyPickEmoji(emotion string) (tool.EmojiRef, bool) {
 	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 	defer cancel()
 
@@ -392,7 +500,7 @@ func (r *Runtime) PickEmoji(emotion string) (tool.EmojiRef, bool) {
 	// 多条命中时随机挑一个，避免每次都是同一张。
 	pick := list[0]
 	if len(list) > 1 {
-		pick = list[r.randN(len(list))]
+		pick = list[rand.Intn(len(list))]
 	}
 
 	return tool.EmojiRef{
@@ -402,8 +510,21 @@ func (r *Runtime) PickEmoji(emotion string) (tool.EmojiRef, bool) {
 	}, true
 }
 
-// SendEmoji 发送一个表情包。
+// SendEmoji 发送一个表情包，实现 tool.Runtime 接口。
+//
+// 被动锚点留空：这个入口是 send_emoji 工具走的，工具拿不到「本轮触发了
+// 哪条入站消息」。reply 的 attach_emoji 走 sendEmojiWithAnchor，那条路径
+// 才知道锚点。
+//
+// 注：send_emoji 这个独立工具在参考实现 1.4.8 里已经不存在
+// （表情包能力并入 reply 的 attach_emoji），所以这里的能力缺口
+// 属于「工具形态本身待收拢」，不是这条路径写错。
 func (r *Runtime) SendEmoji(ref tool.EmojiRef) ([]string, error) {
+	return r.sendEmojiWithAnchor(ref, "")
+}
+
+// sendEmojiWithAnchor 发送表情包并指定被动回复锚点。
+func (r *Runtime) sendEmojiWithAnchor(ref tool.EmojiRef, passiveTo string) ([]string, error) {
 	if ref.Path == "" {
 		return nil, fmt.Errorf("表情包路径为空")
 	}
@@ -422,7 +543,7 @@ func (r *Runtime) SendEmoji(ref tool.EmojiRef) ([]string, error) {
 		Type:   domain.SegmentImage,
 		Binary: binary,
 	}}
-	sent, err := r.sender.SendSegments(ctx, r.scene(), r.targetID, segments, "", domain.Reference{})
+	sent, err := r.sender.SendSegments(ctx, r.scene(), r.targetID, segments, passiveTo, domain.Reference{})
 	if err != nil {
 		return nil, err
 	}
@@ -455,12 +576,4 @@ func (r *Runtime) emojiIDByHash(hash string) int64 {
 		return 0
 	}
 	return e.ID
-}
-
-// randN 返回 [0,n) 的随机整数。
-func (r *Runtime) randN(n int) int {
-	if n <= 1 {
-		return 0
-	}
-	return int(randFloat() * float64(n))
 }

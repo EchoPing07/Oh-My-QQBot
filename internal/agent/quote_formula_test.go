@@ -10,6 +10,7 @@ package agent
 
 import (
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -339,7 +340,7 @@ func TestQuoteCounterBurstCap(t *testing.T) {
 	base := time.Unix(1700000000, 0).UnixNano()
 
 	for i := 0; i < 40; i++ {
-		counter.Record("m"+itoa(i), "same", base+int64(i))
+		counter.Record("m"+strconv.Itoa(i), "same", base+int64(i))
 	}
 	snap, ok := counter.Snapshot("m39", base+100)
 	if !ok {
@@ -359,7 +360,7 @@ func TestQuoteCounterWindowEviction(t *testing.T) {
 	base := time.Unix(1700000000, 0).UnixNano()
 
 	for i := 0; i < 100; i++ {
-		counter.Record("m"+itoa(i), "u", base+int64(i))
+		counter.Record("m"+strconv.Itoa(i), "u", base+int64(i))
 	}
 	// 第 100 条压掉最老的一条。
 	counter.Record("m100", "u", base+100)
@@ -480,8 +481,8 @@ func TestRecordInboundAndOutboundQuote(t *testing.T) {
 	bare := &Runtime{}
 	bare.recordInboundQuote(&domain.Message{MessageID: "x"})
 	bare.recordOutboundQuote([]string{"y"})
-	if got := counterOf(bare); got != nil {
-		t.Errorf("counterOf 应返回 nil，实际 %v", got)
+	if got := bare.quoteCounter; got != nil {
+		t.Errorf("计数器应保持 nil，实际 %v", got)
 	}
 }
 

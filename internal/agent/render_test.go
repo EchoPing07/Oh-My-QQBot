@@ -52,12 +52,12 @@ func TestRenderMessageSegments(t *testing.T) {
 		},
 		{
 			name: "图片",
-			segs: []domain.Segment{domain.Image("https://example.com/a.png")},
+			segs: []domain.Segment{domain.Segment{Type: domain.SegmentImage, URL: "https://example.com/a.png"}},
 			want: "[图片]",
 		},
 		{
 			name: "表情",
-			segs: []domain.Segment{domain.Emoji("https://example.com/e.gif")},
+			segs: []domain.Segment{domain.Segment{Type: domain.SegmentEmoji, URL: "https://example.com/e.gif"}},
 			want: "[表情包]",
 		},
 		{
@@ -100,8 +100,8 @@ func TestRenderMessageSegments(t *testing.T) {
 			segs: []domain.Segment{
 				domain.At("u-3", "小李"),
 				domain.Text("看这张图"),
-				domain.Image("https://example.com/b.png"),
-				domain.Emoji("https://example.com/c.gif"),
+				domain.Segment{Type: domain.SegmentImage, URL: "https://example.com/b.png"},
+				domain.Segment{Type: domain.SegmentEmoji, URL: "https://example.com/c.gif"},
 			},
 			want: "@小李 看这张图 [图片] [表情包]",
 		},
@@ -272,7 +272,7 @@ func TestTruncateMessageWithUsesRunes(t *testing.T) {
 
 	// 短消息一个字节都不该动，也不能被追加替换文案。
 	short := "今天好热"
-	if got := chat.TruncateMessage(short, 100); got != short {
+	if got := chat.TruncateMessageWith(short, 100, "..."); got != short {
 		t.Errorf("短消息不该被处理，实际 %q", got)
 	}
 
@@ -283,7 +283,7 @@ func TestTruncateMessageWithUsesRunes(t *testing.T) {
 
 	// 边界：正好等于上限也不截断。
 	exact := strings.Repeat("木", 100)
-	if got := chat.TruncateMessage(exact, 100); got != exact {
+	if got := chat.TruncateMessageWith(exact, 100, "..."); got != exact {
 		t.Errorf("正好等于上限时不该截断，实际 %q", got)
 	}
 	// 超出 1 个 rune 就要截断。
@@ -326,25 +326,6 @@ func TestRenderBotMessage(t *testing.T) {
 	}
 }
 
-// TestResolveMsgID 验证 msg_id 参数的空值兜底。
-func TestResolveMsgID(t *testing.T) {
-	cases := []struct {
-		raw      string
-		fallback string
-		want     string
-	}{
-		{"m-1", "m-2", "m-1"},
-		{"  m-1  ", "m-2", "m-1"},
-		{"", "m-2", "m-2"},
-		{"   ", "m-2", "m-2"},
-	}
-	for _, c := range cases {
-		if got := resolveMsgID(c.raw, c.fallback); got != c.want {
-			t.Errorf("resolveMsgID(%q, %q) = %q，期望 %q", c.raw, c.fallback, got, c.want)
-		}
-	}
-}
-
 // TestMessagePrefixGroupCard 验证群名片会渲染进 group_card 属性。
 //
 // group_card 是「用户的群名片」，不是群名 —— 参考实现里它决定模型怎么称呼人。
@@ -379,6 +360,10 @@ func TestMessagePrefixGroupCard(t *testing.T) {
 // 参考实现见 maisaka/context/planner_messages.py:44-63：
 // 属性顺序是 msg_id → quote → time → user → group_card。
 // 引用关系只放属性里，不拼进正文 —— 这正是「引用不进正文」那条约定。
+//
+// 注意：msg_id 与 quote 都经过 toDisplayMessageID 缩短（见 alias.go）。
+// `REFIDX_target` 超过 12 字符，所以展示成 7 字符别名；
+// 短 ID（≤12 字符）原样保留，下面「多个引用」那段就用的短 ID。
 func TestMessagePrefixQuoteAttribute(t *testing.T) {
 	msg := &domain.Message{
 		MessageID:  "m-1",
@@ -390,12 +375,21 @@ func TestMessagePrefixQuoteAttribute(t *testing.T) {
 	}
 	got := MessagePrefix(msg)
 
-	want := `<message msg_id="m-1" quote="REFIDX_target" time="13:05:00" user="小明">` + "\n"
+	// 长 ID 必须被缩短成 m + 6 位 base32；绝不出现原始的 100 字符形态。
+	alias := toDisplayMessageID("REFIDX_target")
+	if len(alias) != 7 || alias[0] != 'm' {
+		t.Fatalf("别名形态不对: %q", alias)
+	}
+	if strings.Contains(got, "REFIDX_target") {
+		t.Errorf("长 ID 应被缩短，实际 %q", got)
+	}
+	want := `<message msg_id="m-1" quote="` + alias + `" time="13:05:00" user="小明">` + "\n"
 	if got != want {
 		t.Errorf("前缀 = %q，期望 %q", got, want)
 	}
 
 	// 多个引用用逗号连接（参考实现 _format_quote_ids 的行为）。
+	// 这两个 ID 都 ≤12 字符，所以原样显示。
 	msg.Segments = []domain.Segment{
 		domain.Reply("q-1"), domain.Reply("q-2"), domain.Reply("q-1"), domain.Text("嗯"),
 	}

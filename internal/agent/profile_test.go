@@ -45,6 +45,13 @@ func (r *profileFakeRuntime) SendEmoji(tool.EmojiRef) ([]string, error) {
 	return nil, nil
 }
 
+// ConsecutiveWaits / LookupPersonProfile 只是为了满足 tool.Runtime 接口，
+// 这个测试文件不涉及它们的行为。
+func (r *profileFakeRuntime) ConsecutiveWaits() int { return 0 }
+func (r *profileFakeRuntime) LookupPersonProfile(string, string, int) (tool.PersonProfileRef, bool) {
+	return tool.PersonProfileRef{}, false
+}
+
 func (r *profileFakeRuntime) PersonProfile(userID string) string {
 	r.calls = append(r.calls, userID)
 	return r.profiles[userID]
