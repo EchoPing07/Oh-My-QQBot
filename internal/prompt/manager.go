@@ -92,9 +92,6 @@ func (m *Manager) load() error {
 	return nil
 }
 
-// Reload 重新从磁盘加载，用于热更新提示词。
-func (m *Manager) Reload() error { return m.load() }
-
 // Get 返回原始模板。
 func (m *Manager) Get(name string) (string, bool) {
 	m.mu.RLock()

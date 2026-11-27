@@ -3,29 +3,27 @@
 // 对应 MaiBot 的 src/core/tooling.py + src/maisaka/builtin_tool/。
 //
 // 设计要点：加功能 = 加工具，不动主循环。
-// 每个工具自己声明 schema、自己判断可见性、自己解析参数。
+// 每个工具自己声明 schema、自己解析参数。
 package tool
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
-	"strings"
 	"sync"
 
 	"github.com/ohmyqqbot/oh-my-qqbot/internal/llm"
 )
 
-// Availability 是判断工具是否可用的上下文。
-// 对应 MaiBot 的 ToolAvailabilityContext。
-type Availability struct {
-	SessionID string
-	IsGroup   bool
-	GroupID   string
-	UserID    string
-	Platform  string
-}
+// ErrTargetMessageNotFound 表示「reply 指定的 msg_id 不在当前上下文里」。
+//
+// 对应参考实现 refs/MaiBot/src/maisaka/builtin_tool/reply.py:559-572 的硬失败：
+// 模型填了一个查不到的 msg_id 时必须明确告诉它，而不是静默改成「向当前会话说话」。
+//
+// 单独定义成哨兵错误（而不是靠匹配文案）的原因：错误要经过 agent → tool
+// 两层包装，靠字符串匹配一旦改措辞就失效，且不会报错。
+var ErrTargetMessageNotFound = errors.New("未找到要回复的目标消息")
 
 // Result 是一次工具执行结果。
 // 对应 MaiBot 的 ToolExecutionResult。
@@ -74,6 +72,17 @@ func (inv Invocation) Decode(dst any) error {
 }
 
 // Tool 是所有能力必须实现的接口。
+//
+// 工具是否暴露给模型完全由「有没有注册」决定（见 app.go / harness.go 按配置注册）。
+// 这里曾经有一层 Visible(av) / Availability 的场景过滤，已经删除，原因是：
+// 参考实现的 ToolAvailabilityContext（core/tooling.py:186）真正的过滤依据是
+// builtin_tool/__init__.py:166 的 chat_scope（all/group/private），可它自己全部
+// 内置工具都写着 chat_scope="all" —— 也就是说那套机制在参考实现里同样没被用上，
+// 它是留给插件/MCP 工具的，而我们明确不做插件（见 AGENTS.md 的产品决策）。
+// 我们真正需要按条件隐藏东西的地方是 reply 的 attach_at 参数，那条走的是
+// reply.go 里 Schema() 按 enable_reply_at 现算，路子是对的。
+// 所以一个「所有实现都 return true」的接口只剩误导成本。
+// 将来真要按场景隐藏工具，照参考实现的 chat_scope（all/group/private）加回来。
 type Tool interface {
 	// Name 是工具名，必须唯一。
 	Name() string
@@ -81,8 +90,6 @@ type Tool interface {
 	Description() string
 	// Schema 是参数的 JSON Schema。
 	Schema() map[string]any
-	// Visible 判断当前场景是否暴露这个工具。
-	Visible(av Availability) bool
 	// Execute 执行工具。
 	Execute(ctx context.Context, inv Invocation, rt Runtime) (Result, error)
 }
@@ -103,6 +110,18 @@ type Runtime interface {
 	Wait(seconds float64, reason string) error
 	// Stop 结束本轮思考。
 	Stop(reason string)
+	// ConsecutiveWaits 返回当前已经连续 wait 的次数（不含本次）。
+	//
+	// wait 工具需要它拼回执里的「连续 wait 次数：N。」（参考实现
+	// wait.py:73 的 `consecutive_wait_count`）。这个计数只有循环层
+	// （agent.State）知道，所以必须由 runtime 透出来 —— 工具自己
+	// 存一份会与循环里的计数各数各的。
+	ConsecutiveWaits() int
+	// LookupPersonProfile 按人物 ID 或名字查一份人物画像。
+	//
+	// limit 是候选扫描上限（参考实现 query_person_profile.py:45-50 的
+	// `max(1, min(limit, 20))`）。返回 ok=false 表示查不到。
+	LookupPersonProfile(personID, personName string, limit int) (PersonProfileRef, bool)
 	// Conversation 返回最近的对话历史，供工具读取。
 	Conversation() []llm.Message
 	// RememberReply 记录本次回复，用于后续引用判断。
@@ -170,6 +189,32 @@ type EmojiRef struct {
 	// Description 是情绪标签。
 	Description string
 }
+
+// PersonProfileRef 是一份人物画像。
+//
+// 对应参考实现 query_person_profile.py:89-152 拿到的那份 payload：
+// 正文 + 人的标识 + 显示名。我们比它少了 profile_source / from_cache
+// 这些缓存元信息（我们的画像表里没有这两列）。
+type PersonProfileRef struct {
+	// UserID 是内部人物 ID（平台 openid）。
+	UserID string
+	// DisplayName 是名字（没有画像名字时用调用方给的关键词）。
+	DisplayName string
+	// ProfileText 是画像正文。
+	ProfileText string
+}
+
+// PersonProfileLimitDefault / PersonProfileLimitMax 是 query_person_profile
+// 的 limit 默认值与上限。
+//
+// 逐字照抄参考实现 query_person_profile.py:13,45-50：
+//
+//	DEFAULT_PROFILE_LIMIT = 8
+//	return max(1, min(limit, 20))
+const (
+	PersonProfileLimitDefault = 8
+	PersonProfileLimitMax     = 20
+)
 
 // ReplyRequest 是一次回复请求。
 // 参数与 MaiBot 的 reply 工具对齐。
@@ -257,17 +302,14 @@ func (r *Registry) Get(name string) (Tool, bool) {
 	return t, ok
 }
 
-// Definitions 返回当前场景下可见的工具定义。
-func (r *Registry) Definitions(av Availability) []llm.ToolDefinition {
+// Definitions 返回全部已注册工具的定义，按注册顺序。
+func (r *Registry) Definitions() []llm.ToolDefinition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	out := make([]llm.ToolDefinition, 0, len(r.order))
 	for _, name := range r.order {
 		t := r.tools[name]
-		if !t.Visible(av) {
-			continue
-		}
 		out = append(out, llm.ToolDefinition{
 			Type: "function",
 			Function: llm.ToolFunctionDefine{
@@ -313,29 +355,100 @@ func safeExecute(ctx context.Context, t Tool, inv Invocation, rt Runtime) (resul
 	return t.Execute(ctx, inv, rt)
 }
 
-// BuildToolsDescription 生成给提示词用的工具列表说明。
-// 用于在 system prompt 里补充工具用途（除了 JSON schema 之外的说明）。
-func (r *Registry) BuildToolsDescription(av Availability) string {
+// Availability 描述「当前这一轮请求的场景」，用于按场景过滤工具定义。
+//
+// 对应参考 `core/tooling.py:186` 的 ToolAvailabilityContext 与
+// `builtin_tool/__init__.py:161-172` 的 `_is_builtin_tool_available`：
+//
+//	entry.chat_scope == "all"     → 任何场景都暴露
+//	entry.chat_scope == "group"   → 只有群聊暴露
+//	entry.chat_scope == "private" → 只有私聊暴露
+//
+// # 为什么值得做（而不是「反正都注册了」）
+//
+// 群管理工具（禁言/踢人/撤回）在私聊里是**完全无意义**的：
+// 私聊没有群成员、没有可撤回的他人消息。把它们塞进私聊请求的
+// tools 数组有两个代价：
+//   - token：每个工具定义约 100-300 token，三个工具就是 1000 token；
+//   - 误调用：模型看到 `kick_member` 会尝试它（尤其被问「你能踢人吗」时），
+//     而那次调用必然失败，白烧一轮。
+//
+// 参考对 `attach_at` 也是这么处理的（私聊恒不暴露，见
+// scenes/private/behavior.py:43-45）。我们那处因为拿不到会话场景没做，
+// 现在有了 Availability 就能补上。
+type Availability struct {
+	// IsGroup 表示当前请求来自群聊。
+	IsGroup bool
+}
+
+// ChatScope 是工具适用的聊天场景。
+//
+// 与参考 `BuiltinToolChatScope = Literal["all", "group", "private"]` 对应。
+type ChatScope string
+
+const (
+	// ScopeAll 表示任何场景都暴露（默认）。
+	ScopeAll ChatScope = "all"
+	// ScopeGroup 表示只在群聊暴露。
+	ScopeGroup ChatScope = "group"
+	// ScopePrivate 表示只在私聊暴露。
+	ScopePrivate ChatScope = "private"
+)
+
+// Scoped 是「能声明自己适用场景」的工具的可选接口。
+//
+// 用可选接口而不是往 Tool 里加方法：绝大多数工具是 ScopeAll，
+// 让它们都实现一个返回常量 string 的方法纯属噪声。
+func (a Availability) Allows(scope ChatScope) bool {
+	switch scope {
+	case ScopeGroup:
+		return a.IsGroup
+	case ScopePrivate:
+		return !a.IsGroup
+	default:
+		return true
+	}
+}
+
+// ScopeOf 返回工具声明的适用场景；没实现 Scoped 时按 ScopeAll。
+func ScopeOf(t Tool) ChatScope {
+	if s, ok := t.(Scoped); ok {
+		if scope := s.ChatScope(); scope != "" {
+			return scope
+		}
+	}
+	return ScopeAll
+}
+
+// Scoped 由需要限定场景的工具实现。
+type Scoped interface {
+	// ChatScope 返回该工具适用的聊天场景。
+	ChatScope() ChatScope
+}
+
+// DefinitionsFor 返回在给定场景下应当暴露的工具定义，按注册顺序。
+//
+// 与 Definitions 的关系：那个是「注册表里全部」，这个才是
+// **请求里该带的那份**。Planner 请求应该用这个 ——
+// 用 Definitions 会把私聊无意义的群管理工具一起塞进去。
+func (r *Registry) DefinitionsFor(av Availability) []llm.ToolDefinition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	var lines []string
+	out := make([]llm.ToolDefinition, 0, len(r.order))
 	for _, name := range r.order {
 		t := r.tools[name]
-		if !t.Visible(av) {
+		if !av.Allows(ScopeOf(t)) {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("- %s: %s", t.Name(), t.Description()))
+		out = append(out, llm.ToolDefinition{
+			Type: "function",
+			Function: llm.ToolFunctionDefine{
+				Name:        t.Name(),
+				Description: t.Description(),
+				Parameters:  t.Schema(),
+			},
+		})
 	}
-	if len(lines) == 0 {
-		return ""
-	}
-	return strings.Join(lines, "\n")
-}
-
-// SortedNames 返回按字典序排列的工具名，用于稳定输出。
-func (r *Registry) SortedNames() []string {
-	names := r.Names()
-	sort.Strings(names)
-	return names
+	return out
 }

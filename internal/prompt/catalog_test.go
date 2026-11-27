@@ -19,6 +19,10 @@ func TestEmbeddedNamesCoversEveryChain(t *testing.T) {
 		"planner",                       // Planner system
 		"replyer",                       // Replyer system
 		"reply_attachments",             // 附带图片/表情包时的说明
+		"reply_conversation_analysis",   // Replyer 的「对话局面与关键事实」块
+		"planner_wait_completed",        // wait 到期回执
+		"planner_memory_group",          // Planner 记忆检索规则（群聊）
+		"planner_memory_private",        // Planner 记忆检索规则（私聊）
 		"emoji_content_analysis",        // 表情包打标签
 		"mid_term_memory_summary",       // 聊天回想
 		"person_profile",                // 人物画像
@@ -37,6 +41,37 @@ func TestEmbeddedNamesCoversEveryChain(t *testing.T) {
 			t.Errorf("内嵌模板里缺少 %q（对应链路会静默用兜底文案）", n)
 		}
 	}
+}
+
+// TestPlannerTemplateHasEveryPlaceholder 守 Planner 模板的占位符齐全。
+//
+// 少 {personality} 的表现是：Planner 决策时没有人格，只有 Replyer 有 ——
+// 同一个角色在两段提示词里被理解成两个人。
+func TestPlannerTemplateHasEveryPlaceholder(t *testing.T) {
+	content, ok := EmbeddedDefault("planner")
+	if !ok {
+		t.Fatal("planner 没有内嵌模板")
+	}
+	for _, want := range []string{
+		"{bot_name}", "{bot_alias_notice}", "{personality}", "{behavior_style}",
+		"{bot_nickname_notice}", "{group_chat_attention_block}",
+		"{query_memory_rule}", "{emoji_hint_rule}",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("planner 模板缺少占位符 %q", want)
+		}
+	}
+	if !strings.HasPrefix(content, "你的名字是{bot_name}{bot_alias_notice}。你的性格：{personality}。你的行为风格是：{behavior_style}{bot_nickname_notice}") {
+		t.Errorf("planner 模板首行应与参考实现一致，实际 %q", firstLine(content))
+	}
+}
+
+// firstLine 取首行，用于错误信息。
+func firstLine(s string) string {
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 // TestPlaceholdersExtractsKeys 覆盖占位符提取。

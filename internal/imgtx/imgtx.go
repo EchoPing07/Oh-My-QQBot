@@ -40,7 +40,6 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
-	"strings"
 )
 
 // Format 是识别出的图片格式。
@@ -117,8 +116,6 @@ type Result struct {
 	Binary []byte
 	// MimeType 是转换后的 MIME。
 	MimeType string
-	// Converted 表示是否真的做了转换。
-	Converted bool
 	// Format 是原始格式。
 	Format Format
 }
@@ -171,7 +168,7 @@ func Normalize(data []byte) (Result, error) {
 		if err != nil {
 			return Result{Format: format}, fmt.Errorf("GIF 首帧转 PNG 失败: %w", err)
 		}
-		return Result{Binary: out, MimeType: "image/png", Converted: true, Format: format}, nil
+		return Result{Binary: out, MimeType: "image/png", Format: format}, nil
 
 	case FormatBMP:
 		img, err := decodeBMP(data)
@@ -182,7 +179,7 @@ func Normalize(data []byte) (Result, error) {
 		if err != nil {
 			return Result{Format: format}, fmt.Errorf("BMP 转 JPEG 失败: %w", err)
 		}
-		return Result{Binary: out, MimeType: "image/jpeg", Converted: true, Format: format}, nil
+		return Result{Binary: out, MimeType: "image/jpeg", Format: format}, nil
 
 	case FormatWEBP:
 		// 标准库没有 WEBP 解码器。不引入新依赖，所以只能明确拒绝。
@@ -208,7 +205,7 @@ func Normalize(data []byte) (Result, error) {
 		if err != nil {
 			return Result{Format: format}, fmt.Errorf("转 JPEG 失败: %w", err)
 		}
-		return Result{Binary: out, MimeType: "image/jpeg", Converted: true, Format: format}, nil
+		return Result{Binary: out, MimeType: "image/jpeg", Format: format}, nil
 	}
 }
 
@@ -286,9 +283,10 @@ func encodePNG(img image.Image) ([]byte, error) {
 // flattenAlpha 把任意图片按标准 alpha 合成铺到白底上。
 //
 // 为什么不再按类型分支判断「有没有 alpha」（audit 11 P2-8/P2-9）：
-//  - 旧实现把 At().RGBA() 的**预乘**值又乘了一次 alpha，半透明像素偏暗；
-//  - 旧实现的类型 switch 只认 NRGBA/RGBA 系，Paletted（绝大多数表情包）
-//    被跳过，透明区域变黑。
+//   - 旧实现把 At().RGBA() 的**预乘**值又乘了一次 alpha，半透明像素偏暗；
+//   - 旧实现的类型 switch 只认 NRGBA/RGBA 系，Paletted（绝大多数表情包）
+//     被跳过，透明区域变黑。
+//
 // 现在无条件走标准 draw 合成，对 Paletted/NRGBA/RGBA/Gray 全类型通用，
 // 是唯一不会漏类型的写法：
 //  1. 先用 draw.Src 铺纯白底；
@@ -397,34 +395,145 @@ func decodeBMP(data []byte) (image.Image, error) {
 
 // DecodeAny 尽力解码任意可识别格式，主要用于测试与调试。
 //
-// GIF 依赖生产代码 import image/gif（gif.Decode）注册的解码器；
-// 测试包刻意不 import image/gif，防止「包自身没注册」被测试
-// 的 import 副作用藏住（audit 11 P2-10）。
-func DecodeAny(data []byte) (image.Image, Format, error) {
-	format := Sniff(data)
-	if format == FormatBMP {
-		img, err := decodeBMP(data)
-		return img, format, err
-	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	return img, format, err
-}
 
-// SupportedMimeTypes 返回**可原样直通**的 MIME 列表，供调用方做快速判断。
+// Options 是图片整理的选项。
 //
-// 注意不含 image/gif：GIF 必须先经 Normalize 转成首帧 PNG 才能发
-// （部分 OpenAI 兼容接口拒绝动画 GIF，见 isModelFriendly 的注释）。
-func SupportedMimeTypes() []string {
-	return []string{"image/jpeg", "image/png"}
+// 对应参考实现 official_configs.py:342-358 的 `visual.image_quality`：
+// 聊天图片发给规划和回复模型前的**最长边**限制
+// （normal 512 / high 1024，等比例缩小、小图不放大、不修改原图和表情包）。
+//
+// 为什么必须缩放（而不是只转格式）：一张 4000×3000 的手机照片
+// base64 之后是几 MB 文本，模型端要么拒收、要么把整轮 token 预算吃光。
+// 参考实现为此专门加了画质档，我们之前只转格式不缩放。
+type Options struct {
+	// MaxSide 是缩放后的最长边像素上限；<=0 表示不缩放。
+	//
+	// 等比例缩小：短边按同一比例算，不会变形。
+	// **小图不放大**：原图最长边已小于 MaxSide 时原样返回 —
+	// 放大不会增加任何信息，只会让文件变大。
+	MaxSide int
 }
 
-// IsSupportedMime 判断 MIME 是否可直接发给模型。
-func IsSupportedMime(mime string) bool {
-	mime = strings.ToLower(strings.TrimSpace(mime))
-	for _, s := range SupportedMimeTypes() {
-		if mime == s {
-			return true
+// NormalizeWithOptions 按选项整理图片。
+//
+// 与 Normalize 的关系：Normalize 等价于 `NormalizeWithOptions(data, Options{})`
+// （不缩放）。保留两个入口是因为绝大多数调用点不需要缩放，
+// 让它们继续写 Normalize 更清楚。
+//
+// 缩放发生在**格式统一之后**：先拿到模型能接受的格式（JPEG/PNG），
+// 再按最长边缩小，这样缩放只处理一种解码器路径。
+func NormalizeWithOptions(data []byte, opt Options) (Result, error) {
+	res, err := Normalize(data)
+	if err != nil {
+		return res, err
+	}
+	if opt.MaxSide <= 0 {
+		return res, nil
+	}
+
+	img, format, err := image.Decode(bytes.NewReader(res.Binary))
+	if err != nil {
+		// 解不开就返回原结果而不是报错：缩放是「锦上添花」，
+		// 而这张图已经通过了 Normalize 的格式校验，说明模型能接受它。
+		// 为了缩放失败就把一张可用的图丢掉，是拿确定收益换不确定代价。
+		return res, nil
+	}
+
+	shrunk := shrinkToMaxSide(img, opt.MaxSide)
+	if shrunk == nil {
+		// 已经够小，原样返回（**不重新编码**：重编码只会掉质量）。
+		return res, nil
+	}
+
+	// 输出格式跟输入一致：PNG 保持 PNG（可能有透明通道），
+	// 其余一律 JPEG（体积小、视觉模型都支持）。
+	var out []byte
+	var mime string
+	if format == "png" {
+		out, err = encodePNG(flattenAlpha(shrunk))
+		mime = "image/png"
+	} else {
+		out, err = encodeJPEG(shrunk)
+		mime = "image/jpeg"
+	}
+	if err != nil {
+		return res, nil
+	}
+	res.Binary = out
+	res.MimeType = mime
+	return res, nil
+}
+
+// shrinkToMaxSide 把图片等比例缩到最长边不超过 maxSide。
+//
+// 返回 nil 表示「不需要缩放」（原图已经够小，或 maxSide 非正）。
+// 返回 nil 而不是返回原图，是为了让调用方能区分「缩放过」与「没缩」——
+// 没缩时不该重编码。
+func shrinkToMaxSide(img image.Image, maxSide int) image.Image {
+	if maxSide <= 0 || img == nil {
+		return nil
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	longest := w
+	if h > longest {
+		longest = h
+	}
+	if longest <= 0 || longest <= maxSide {
+		return nil
+	}
+
+	// 等比例：短边按同一比例算，至少 1 像素（极扁的图不能缩成 0）。
+	scale := float64(maxSide) / float64(longest)
+	nw := int(float64(w)*scale + 0.5)
+	nh := int(float64(h)*scale + 0.5)
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+
+	// 用标准库的双线性近似（nearest 在大比例缩小时锯齿很重，
+	// 而视觉模型看的是内容而不是像素级细节，双线性够用且不引依赖）。
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	for y := 0; y < nh; y++ {
+		for x := 0; x < nw; x++ {
+			// 取源图对应区域的平均色：把源图按目标尺寸切块后求平均，
+			// 等价于盒式滤波（box filter）。缩小时它比最近邻好得多，
+			// 实现也不到 20 行。
+			sx0 := b.Min.X + x*w/nw
+			sx1 := b.Min.X + (x+1)*w/nw
+			sy0 := b.Min.Y + y*h/nh
+			sy1 := b.Min.Y + (y+1)*h/nh
+			if sx1 <= sx0 {
+				sx1 = sx0 + 1
+			}
+			if sy1 <= sy0 {
+				sy1 = sy0 + 1
+			}
+			var r, g, bl, a uint32
+			var n uint32
+			for sy := sy0; sy < sy1; sy++ {
+				for sx := sx0; sx < sx1; sx++ {
+					pr, pg, pb, pa := img.At(sx, sy).RGBA()
+					r += pr
+					g += pg
+					bl += pb
+					a += pa
+					n++
+				}
+			}
+			if n == 0 {
+				continue
+			}
+			dst.SetRGBA(x, y, color.RGBA{
+				R: uint8(r / n >> 8),
+				G: uint8(g / n >> 8),
+				B: uint8(bl / n >> 8),
+				A: uint8(a / n >> 8),
+			})
 		}
 	}
-	return false
+	return dst
 }

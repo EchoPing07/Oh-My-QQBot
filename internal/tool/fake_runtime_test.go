@@ -26,6 +26,10 @@ type fakeRuntime struct {
 	pickEmojiFn    func(emotion string) (EmojiRef, bool)
 	sendEmojiFn    func(ref EmojiRef) ([]string, error)
 	conversationFn func() []llm.Message
+	profileFn      func(personID, personName string, limit int) (PersonProfileRef, bool)
+
+	// consecutiveWaits 是 ConsecutiveWaits 的返回值（模拟循环层的计数）。
+	consecutiveWaits int
 
 	// 调用记录。
 	replyCalls      []ReplyRequest
@@ -36,6 +40,14 @@ type fakeRuntime struct {
 	searchCalls     []MemoryQuery
 	pickEmojiCalls  []string
 	sendEmojiCalls  []EmojiRef
+	profileCalls    []profileCall
+}
+
+// profileCall 记录一次画像查询的入参。
+type profileCall struct {
+	personID   string
+	personName string
+	limit      int
 }
 
 type waitCall struct {
@@ -68,6 +80,18 @@ func (r *fakeRuntime) Wait(seconds float64, reason string) error {
 }
 
 func (r *fakeRuntime) Stop(reason string) { r.stopCalls = append(r.stopCalls, reason) }
+
+// ConsecutiveWaits 返回预设的连续 wait 次数。
+func (r *fakeRuntime) ConsecutiveWaits() int { return r.consecutiveWaits }
+
+// LookupPersonProfile 记录并返回预设的画像。
+func (r *fakeRuntime) LookupPersonProfile(personID, personName string, limit int) (PersonProfileRef, bool) {
+	r.profileCalls = append(r.profileCalls, profileCall{personID: personID, personName: personName, limit: limit})
+	if r.profileFn != nil {
+		return r.profileFn(personID, personName, limit)
+	}
+	return PersonProfileRef{}, false
+}
 
 func (r *fakeRuntime) Conversation() []llm.Message {
 	if r.conversationFn != nil {

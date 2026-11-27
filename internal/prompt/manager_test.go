@@ -191,37 +191,6 @@ func TestManagerDiskOverridesEmbedded(t *testing.T) {
 	}
 }
 
-// TestManagerReloadPicksUpChanges 校验热更新路径。
-func TestManagerReloadPicksUpChanges(t *testing.T) {
-	dir := t.TempDir()
-	localeDir := filepath.Join(dir, "zh-CN")
-	if err := os.MkdirAll(localeDir, 0o755); err != nil {
-		t.Fatalf("创建目录失败: %v", err)
-	}
-	path := filepath.Join(localeDir, "planner.prompt")
-	if err := os.WriteFile(path, []byte("第一版"), 0o644); err != nil {
-		t.Fatalf("写入模板失败: %v", err)
-	}
-
-	m, err := New(dir, "zh-CN")
-	if err != nil {
-		t.Fatalf("创建 Manager 失败: %v", err)
-	}
-	if got, _ := m.Get("planner"); got != "第一版" {
-		t.Fatalf("planner = %q，期望 %q", got, "第一版")
-	}
-
-	if err := os.WriteFile(path, []byte("第二版"), 0o644); err != nil {
-		t.Fatalf("改写模板失败: %v", err)
-	}
-	if err := m.Reload(); err != nil {
-		t.Fatalf("Reload 失败: %v", err)
-	}
-	if got, _ := m.Get("planner"); got != "第二版" {
-		t.Errorf("Reload 后 planner = %q，期望 %q", got, "第二版")
-	}
-}
-
 // TestManagerMustGetMissing 校验缺失模板报错。
 func TestManagerMustGetMissing(t *testing.T) {
 	m, err := New("", "zh-CN")

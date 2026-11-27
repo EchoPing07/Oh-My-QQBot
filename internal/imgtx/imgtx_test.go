@@ -63,9 +63,6 @@ func TestNormalizeKeepsFriendlyFormats(t *testing.T) {
 			if err != nil {
 				t.Fatalf("不该报错: %v", err)
 			}
-			if got.Converted {
-				t.Error("友好格式不该被转换")
-			}
 			if got.MimeType != tc.mime {
 				t.Errorf("MIME = %q，期望 %q", got.MimeType, tc.mime)
 			}
@@ -87,9 +84,6 @@ func TestNormalizeConvertsBMP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BMP 转码失败: %v", err)
 	}
-	if !got.Converted {
-		t.Error("BMP 应该被转换")
-	}
 	if got.MimeType != "image/jpeg" {
 		t.Errorf("MIME = %q，期望 image/jpeg", got.MimeType)
 	}
@@ -109,9 +103,6 @@ func TestNormalizeBMP32(t *testing.T) {
 	got, err := Normalize(bmp)
 	if err != nil {
 		t.Fatalf("32 位 BMP 转码失败: %v", err)
-	}
-	if !got.Converted {
-		t.Error("应该被转换")
 	}
 
 	img, err := jpeg.Decode(bytes.NewReader(got.Binary))
@@ -240,40 +231,6 @@ func TestFlattenAlphaKeepsOpaque(t *testing.T) {
 	}
 }
 
-// TestIsSupportedMime 验证 MIME 判断。
-//
-// image/gif 不在直通集合里：必须先经 Normalize 转成首帧 PNG
-// （部分 OpenAI 兼容接口拒绝动画 GIF，audit 11 P1-3）。
-func TestIsSupportedMime(t *testing.T) {
-	yes := []string{"image/jpeg", "image/png", "IMAGE/PNG", " image/jpeg "}
-	no := []string{"image/gif", "image/webp", "image/bmp", "application/octet-stream", ""}
-
-	for _, m := range yes {
-		if !IsSupportedMime(m) {
-			t.Errorf("%q 应被支持", m)
-		}
-	}
-	for _, m := range no {
-		if IsSupportedMime(m) {
-			t.Errorf("%q 不该被支持", m)
-		}
-	}
-}
-
-// TestDecodeAnyBMP 验证 DecodeAny 对 BMP 的分派。
-func TestDecodeAnyBMP(t *testing.T) {
-	img, format, err := DecodeAny(makeBMP(t, 3, 3, 24))
-	if err != nil {
-		t.Fatalf("解码失败: %v", err)
-	}
-	if format != FormatBMP {
-		t.Errorf("格式 = %q，期望 bmp", format)
-	}
-	if b := img.Bounds(); b.Dx() != 3 || b.Dy() != 3 {
-		t.Errorf("尺寸 = %dx%d", b.Dx(), b.Dy())
-	}
-}
-
 // ============ 测试辅助 ============
 
 func solidImage(w, h int) image.Image {
@@ -392,9 +349,6 @@ func TestNormalizeGIFToFirstFramePNG(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GIF 转码失败: %v", err)
 	}
-	if !got.Converted {
-		t.Error("GIF 应被转换为 PNG")
-	}
 	if got.MimeType != "image/png" {
 		t.Errorf("MIME = %q，期望 image/png", got.MimeType)
 	}
@@ -460,24 +414,24 @@ func TestNormalizeGIFFlattensTransparency(t *testing.T) {
 	}
 }
 
-// TestDecodeAnyGIFWithoutGifImport 守住「imgtx 包自身注册了 GIF 解码器」
+// TestNormalizeGIFWithoutGifImport 守住「imgtx 包自身注册了 GIF 解码器」
 // （audit 11 P2-10）。
 //
 // 整个测试包都不 import image/gif（构造数据用手写字节，见 buildGIF），
-// 所以 DecodeAny 对 GIF 的解码只能依赖 imgtx.go（生产代码）里
+// 所以 Normalize 对 GIF 首帧的解码只能依赖 imgtx.go（生产代码）里
 // gif.Decode 带来的注册。以前 image/gif 只出现在字符串里、
 // 没进主程序依赖图，这个场景会返回 image: unknown format ——
 // 而旧测试因为自己 import 了 image/gif 根本测不出来。
-func TestDecodeAnyGIFWithoutGifImport(t *testing.T) {
-	img, format, err := DecodeAny(buildGIF(t, gifTestFrame{}))
+func TestNormalizeGIFWithoutGifImport(t *testing.T) {
+	got, err := Normalize(buildGIF(t, gifTestFrame{}))
 	if err != nil {
-		t.Fatalf("DecodeAny 应能解 GIF（依赖生产代码注册的解码器）: %v", err)
+		t.Fatalf("Normalize 应能解 GIF 首帧（依赖生产代码注册的解码器）: %v", err)
 	}
-	if format != FormatGIF {
-		t.Errorf("格式 = %q，期望 gif", format)
+	if got.Format != FormatGIF {
+		t.Errorf("格式 = %q，期望 gif", got.Format)
 	}
-	if b := img.Bounds(); b.Dx() != 1 || b.Dy() != 1 {
-		t.Errorf("尺寸 = %dx%d", b.Dx(), b.Dy())
+	if got.MimeType != "image/png" {
+		t.Errorf("GIF 应转成首帧 PNG，实际 MIME = %q", got.MimeType)
 	}
 }
 
@@ -677,4 +631,127 @@ func pngHeaderWithSize(w, h int) []byte {
 	b = append(b, ihdr...)
 	b = binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(append([]byte("IHDR"), ihdr...)))
 	return b
+}
+
+// TestShrinkToMaxSide 是「画质档」的核心：等比例缩到最长边不超过上限。
+//
+// 对应参考 official_configs.py:342-358 的 visual.image_quality
+// （normal 512 / high 1024）。之前 imgtx 只转格式不缩放，
+// 一张 4000×3000 的手机照片 base64 之后是几 MB 文本，
+// 模型端要么拒收、要么把整轮 token 预算吃光。
+func TestShrinkToMaxSide(t *testing.T) {
+	// 构造 400×200 的红图（2:1）。
+	mk := func(w, h int) image.Image {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 255, A: 255})
+			}
+		}
+		return img
+	}
+
+	t.Run("等比例缩小保持宽高比", func(t *testing.T) {
+		out := shrinkToMaxSide(mk(400, 200), 100)
+		if out == nil {
+			t.Fatal("400x200 缩到上限 100 应返回缩放结果")
+		}
+		b := out.Bounds()
+		if b.Dx() != 100 || b.Dy() != 50 {
+			t.Errorf("尺寸 = %dx%d，期望 100x50（2:1 等比例）", b.Dx(), b.Dy())
+		}
+	})
+
+	t.Run("竖图按高度缩", func(t *testing.T) {
+		out := shrinkToMaxSide(mk(200, 400), 100)
+		if out == nil {
+			t.Fatal("应返回缩放结果")
+		}
+		b := out.Bounds()
+		if b.Dx() != 50 || b.Dy() != 100 {
+			t.Errorf("尺寸 = %dx%d，期望 50x100", b.Dx(), b.Dy())
+		}
+	})
+
+	t.Run("小图不放大", func(t *testing.T) {
+		// 参考实现明确「小图不放大」（official_configs.py:352 的描述）。
+		// 放大不增加任何信息，只会让文件变大。
+		if out := shrinkToMaxSide(mk(50, 50), 512); out != nil {
+			b := out.Bounds()
+			t.Errorf("50x50 已小于上限 512，不该缩放，实际 %dx%d", b.Dx(), b.Dy())
+		}
+	})
+
+	t.Run("恰好等于上限不缩放", func(t *testing.T) {
+		if out := shrinkToMaxSide(mk(512, 512), 512); out != nil {
+			t.Error("恰好等于上限时不该缩放（<= 判断）")
+		}
+	})
+
+	t.Run("极扁的图短边至少 1 像素", func(t *testing.T) {
+		out := shrinkToMaxSide(mk(1000, 3), 100)
+		if out == nil {
+			t.Fatal("应返回缩放结果")
+		}
+		b := out.Bounds()
+		if b.Dy() < 1 {
+			t.Errorf("短边 = %d，不能缩成 0（会得到非法图片）", b.Dy())
+		}
+	})
+
+	t.Run("上限为 0 表示不缩放", func(t *testing.T) {
+		if out := shrinkToMaxSide(mk(4000, 3000), 0); out != nil {
+			t.Error("MaxSide=0 表示不缩放")
+		}
+	})
+
+	t.Run("nil 图不 panic", func(t *testing.T) {
+		if out := shrinkToMaxSide(nil, 100); out != nil {
+			t.Error("nil 图应返回 nil")
+		}
+	})
+}
+
+// TestNormalizeWithOptionsShrinks 是「选项真的接进了 Normalize 流程」的回归。
+//
+// 只测 shrinkToMaxSide 证明不了接线：那个函数可能写了却没人调
+// （AGENTS 第 56 条：只有测试在调 = 死代码）。
+func TestNormalizeWithOptionsShrinks(t *testing.T) {
+	// 构造一张 400×200 的 PNG。
+	src := image.NewRGBA(image.Rect(0, 0, 400, 200))
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 400; x++ {
+			src.SetRGBA(x, y, color.RGBA{G: 200, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatalf("构造 PNG 失败: %v", err)
+	}
+
+	res, err := NormalizeWithOptions(buf.Bytes(), Options{MaxSide: 100})
+	if err != nil {
+		t.Fatalf("整理失败: %v", err)
+	}
+	img, _, err := image.Decode(bytes.NewReader(res.Binary))
+	if err != nil {
+		t.Fatalf("输出不是合法图片: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() != 100 || b.Dy() != 50 {
+		t.Errorf("输出尺寸 = %dx%d，期望 100x50", b.Dx(), b.Dy())
+	}
+
+	// 不传选项时保持原尺寸（Normalize 语义不变）。
+	res2, err := NormalizeWithOptions(buf.Bytes(), Options{})
+	if err != nil {
+		t.Fatalf("整理失败: %v", err)
+	}
+	img2, _, err := image.Decode(bytes.NewReader(res2.Binary))
+	if err != nil {
+		t.Fatalf("输出不是合法图片: %v", err)
+	}
+	if img2.Bounds().Dx() != 400 {
+		t.Errorf("不传选项时宽度 = %d，期望 400（不该缩放）", img2.Bounds().Dx())
+	}
 }

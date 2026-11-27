@@ -51,12 +51,19 @@ func ReplyerStyleHint(style string) string {
 //
 //	你想要回复的消息是 {sender} 发送的 msg_id为 {id} 的消息，你这次要回复的就是这条
 //	目标消息，不要把其他历史消息当成当前回复对象。
+//	- quote={q1,q2}                     ← 目标消息自己引用了谁（可选）
 //	- 发言内容：{content}
 //
+// quoteIDs 是**目标消息引用的那些消息**的 ID（1.3.12 的 maisaka_generator_base.py:205-206
+// 逐字为 `- quote={','.join(...)}`）。没有引用时整行省略。
+// 这一行让 Replyer 也能看见链式引用（A 引用 B、B 引用 C），
+// 与 Planner 侧的 `quote=` 属性信息对齐 —— 之前 Planner 看得到、Replyer 看不到。
+//
+// 用变参传 quoteIDs：绝大多数调用点没有引用信息，变参让他们不必多写一个 nil。
 // 这一块同时解决两个问题：把「回哪条」钉死，以及给模型一个
 // 「只输出正文」的强锚点 —— 它比任何格式说明都更能压住指令回声。
 // content 按参考实现截断到 300 字。
-func TargetMessageBlock(sender, msgID, content string) string {
+func TargetMessageBlock(sender, msgID, content string, quoteIDs ...string) string {
 	if s := strings.TrimSpace(msgID); s == "" {
 		return ""
 	}
@@ -64,7 +71,7 @@ func TargetMessageBlock(sender, msgID, content string) string {
 	if name == "" {
 		name = "对方"
 	}
-	body := Truncate(content, 300)
+	body := truncate(content, 300)
 	if body == "" {
 		body = "[无可见文本内容]"
 	}
@@ -74,9 +81,40 @@ func TargetMessageBlock(sender, msgID, content string) string {
 	b.WriteString(" 发送的 msg_id为 ")
 	b.WriteString(strings.TrimSpace(msgID))
 	b.WriteString(" 的消息，你这次要回复的就是这条目标消息，不要把其他历史消息当成当前回复对象。\n")
+	if line := quoteLine(quoteIDs); line != "" {
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
 	b.WriteString("- 发言内容：")
 	b.WriteString(body)
 	return b.String()
+}
+
+// quoteLine 拼出目标消息块里的 `- quote=…` 行。
+//
+// 逐字照抄 1.3.12 maisaka_generator_base.py:205-206：
+//
+//	target_lines.append(f"- quote={','.join(to_display_message_id(quote_id) for quote_id in quote_ids)}")
+//
+// 空 ID 与重复 ID 都跳过（参考实现对重复也去重）。全空时返回空串，整行省略。
+func quoteLine(quoteIDs []string) string {
+	cleaned := make([]string, 0, len(quoteIDs))
+	seen := make(map[string]struct{}, len(quoteIDs))
+	for _, raw := range quoteIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleaned = append(cleaned, id)
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	return "- quote=" + strings.Join(cleaned, ",")
 }
 
 // SelfTargetMessageBlock 构造「回复自己发过的消息」块。
@@ -84,18 +122,21 @@ func TargetMessageBlock(sender, msgID, content string) string {
 // 原文见 maisaka_generator_base.py:176 的 is_bot_self 分支：
 // 要明确告诉模型「这是你自己说的」，否则它会把上一条自发言
 // 当成群友说的话去回应（自我对话）。
-func SelfTargetMessageBlock(botName, msgID, content string) string {
+func SelfTargetMessageBlock(botName, msgID, content string, quoteIDs ...string) string {
 	name := strings.TrimSpace(botName)
 	if name == "" {
 		name = "你"
 	}
-	body := Truncate(content, 300)
+	body := truncate(content, 300)
 	if body == "" {
 		body = "[无可见文本内容]"
 	}
-	return "你想要补充说明你自己（" + name + "） 发送的 msg_id为 " + strings.TrimSpace(msgID) +
-		" 的消息，你可以在这条目标消息的基础上补充发言，不要把你自己的发言当成别人的发言。\n" +
-		"- 你之前的发言内容：" + body
+	out := "你想要补充说明你自己（" + name + "） 发送的 msg_id为 " + strings.TrimSpace(msgID) +
+		" 的消息，你可以在这条目标消息的基础上补充发言，不要把你自己的发言当成别人的发言。\n"
+	if line := quoteLine(quoteIDs); line != "" {
+		out += line + "\n"
+	}
+	return out + "- 你之前的发言内容：" + body
 }
 
 // CurrentTimeLine 返回 Replyer 末尾块的「当前时间」行。
@@ -159,10 +200,10 @@ func JoinChineseItems(items []string) string {
 	}
 }
 
-// Truncate 按 rune 截断字符串，超长时补省略号。
+// truncate 按 rune 截断字符串，超长时补省略号。
 //
 // 不能按 byte 切：中文会被劈成非法 UTF-8，整条 JSON 请求都发不出去。
-func Truncate(s string, limit int) string {
+func truncate(s string, limit int) string {
 	if limit <= 0 {
 		return s
 	}
@@ -197,19 +238,25 @@ func GroupChatAttentionBlock(isGroup bool, groupPrompt, privatePrompt string) st
 	return b.String()
 }
 
-// QueryMemoryRule 构造记忆检索规则块。
+// QueryMemoryRule 返回记忆检索规则块（模板缺失时的兜底）。
 //
-// 严格照抄 MaiBot _build_query_memory_rule 的群聊 / 私聊两套措辞：
-// 群聊强调「不要把私聊或个人隐私记忆带到群聊里」，
-// 私聊强调「对方提到之前/上次/还记得吗等信号时更积极检索」。
+// 1.4.8 把这两段从代码常量改成了可编辑模板：
+//
+//	instructions/memory/planner_memory_group.prompt   （群聊）
+//	instructions/memory/planner_memory_private.prompt （私聊）
+//
+// 取值入口是 Scenes.MemoryRule，它会先查模板、再退回这里的常量。
+// 保留常量而不是直接删掉，是因为「模板文件被用户删了」时
+// 提示词里必须还有这段 —— 它的作用是「要不要检索记忆」，
+// 少了会让模型永远想不起来用 query_memory。
+//
+// 下面的文案是 1.3.12 版（原文见 v1.3.12 chat_loop_service.py 的
+// `_build_query_memory_rule` 中文分支），只在模板缺失时生效。
 func QueryMemoryRule(isGroup bool) string {
 	if isGroup {
-		return "- query_memory()：只有回复明显依赖群内过去对话、共同经历、公开约定、任务进展或近期线索时使用；" +
-			"不要为了寒暄、即时情绪回应、轻松接话、只看最近消息就能回答的内容而检索。" +
-			"不要把私聊或个人隐私记忆带到群聊里。"
+		return "query_memory工具可以帮你查询过往记忆，当回复明显依赖群内过去对话、共同经历、公开约定、任务进展或近期线索时使用；不要把私聊或个人隐私记忆带到群聊里。"
 	}
-	return "- query_memory()：当对方提到“之前”“上次”“最近”“还记得吗”“我喜欢”“我说过”等信号，" +
-		"或回复依赖长期偏好、先前承诺、共同经历、人物长期信息时，可以更积极检索。"
+	return "query_memory可以查询你过去的记忆，当对方提到“之前”“上次”“最近”“还记得吗”“我喜欢”“我说过”等信号，或回复依赖长期偏好、先前承诺、共同经历、人物长期信息时，可以更积极检索。"
 }
 
 // BotAliasNotice 构造紧跟在名字后面的别名说明。

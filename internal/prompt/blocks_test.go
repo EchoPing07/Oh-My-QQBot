@@ -11,6 +11,9 @@ import (
 
 // TestQueryMemoryRuleGroupVsPrivate 防的是「群聊里用了私聊措辞」：
 // 两套措辞的作用不一样，群聊版要强调不要把私聊隐私带进群。
+//
+// 文案在 1.4.8 改成了散文式开头（不再是 `- query_memory()：`），
+// 且搬进了可编辑模板；这里的常量只是模板缺失时的兜底。
 func TestQueryMemoryRuleGroupVsPrivate(t *testing.T) {
 	group := QueryMemoryRule(true)
 	private := QueryMemoryRule(false)
@@ -22,10 +25,12 @@ func TestQueryMemoryRuleGroupVsPrivate(t *testing.T) {
 		t.Error("群聊与私聊的记忆检索规则必须不同")
 	}
 
-	if !strings.HasPrefix(group, "- query_memory()：") {
+	// 1.4.8 的开头：群聊是「query_memory工具可以帮你查询过往记忆」，
+	// 私聊是「query_memory可以查询你过去的记忆」。
+	if !strings.HasPrefix(group, "query_memory工具可以帮你查询过往记忆") {
 		t.Errorf("群聊规则前缀 = %q", head(group, 30))
 	}
-	if !strings.HasPrefix(private, "- query_memory()：") {
+	if !strings.HasPrefix(private, "query_memory可以查询你过去的记忆") {
 		t.Errorf("私聊规则前缀 = %q", head(private, 30))
 	}
 
@@ -42,6 +47,75 @@ func TestQueryMemoryRuleGroupVsPrivate(t *testing.T) {
 	// 群聊版不应该出现私聊版的信号词提醒。
 	if strings.Contains(group, "还记得吗") {
 		t.Error("群聊规则不应包含私聊的信号词提醒")
+	}
+}
+
+// TestMemoryRuleUsesTemplate 守「记忆规则读的是可编辑模板」。
+//
+// 1.4.8 把这段从代码常量搬进了 prompts 模板，
+// 所以用户改模板必须立刻生效 —— 读不到模板时才回落到常量。
+func TestMemoryRuleUsesTemplate(t *testing.T) {
+	m, err := New("", "zh-CN")
+	if err != nil {
+		t.Fatalf("加载模板失败: %v", err)
+	}
+	if got := MemoryRule(m, true); got != QueryMemoryRule(true) {
+		t.Errorf("群聊规则 = %q，期望等于内嵌模板正文", got)
+	}
+
+	// 模板被删掉时必须回落到常量，而不是返回空串
+	// （空串会让「要不要检索记忆」这段整段消失，模型永远想不起来查记忆）。
+	if got := MemoryRule(nil, false); got == "" {
+		t.Error("没有 Manager 时应回落到常量，不能返回空串")
+	}
+}
+
+// TestWaitCompletedRendersState 守等待结束回执的模板渲染。
+//
+// 模板正文逐字照抄参考实现 planner_wait_completed.prompt，
+// 六个字段的说明一个字都不能少（模型靠它们理解 requested_seconds=null 的含义）。
+func TestWaitCompletedRendersState(t *testing.T) {
+	m, err := New("", "zh-CN")
+	if err != nil {
+		t.Fatalf("加载模板失败: %v", err)
+	}
+	state := `{"elapsed_seconds": 12.3, "requested_seconds": 30, "has_new_messages": false}`
+	got := WaitCompleted(m, state)
+
+	if !strings.HasPrefix(got, "[等待结束]") {
+		t.Errorf("首行必须是 [等待结束]，实际 %q", head(got, 40))
+	}
+	for _, want := range []string{
+		state,
+		"elapsed_seconds 是实际等待秒数",
+		"requested_seconds 是原计划秒数",
+		"has_new_messages 表示期间是否收到新输入",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("回执缺少 %q：%q", want, got)
+		}
+	}
+}
+
+// TestConversationAnalysisRendersPrompt 守 Replyer 的对话局面块。
+//
+// 模板正文逐字照抄 reply_conversation_analysis.prompt：
+//
+//	对话局面与关键事实：
+//	“{chat_anlyze}”
+func TestConversationAnalysisRendersPrompt(t *testing.T) {
+	m, err := New("", "zh-CN")
+	if err != nil {
+		t.Fatalf("加载模板失败: %v", err)
+	}
+	got := ConversationAnalysis(m, "小明的猫丢了，正在着急")
+	want := "对话局面与关键事实：\n“小明的猫丢了，正在着急”"
+	if got != want {
+		t.Errorf("渲染结果 = %q，期望 %q", got, want)
+	}
+	// 空输入返回空串：绝不能产出「对话局面与关键事实：\n“”」这种空壳。
+	if got := ConversationAnalysis(m, "   "); got != "" {
+		t.Errorf("空输入应返回空串，实际 %q", got)
 	}
 }
 
@@ -221,6 +295,43 @@ func TestReplyerStyleHint(t *testing.T) {
 		if got := ReplyerStyleHint(s); got != "" {
 			t.Errorf("%q 应返回空串，实际 %q", s, got)
 		}
+	}
+}
+
+// TestTargetMessageBlockQuoteLine 守目标消息块里的 `- quote=` 行。
+//
+// 逐字照抄 1.3.12 maisaka_generator_base.py:205-206：
+//
+//	target_lines.append(f"- quote={','.join(...)}")
+//
+// 这一行让 Replyer 也能看见链式引用（A 引用 B、B 引用 C）。
+// 之前只有 Planner 侧有 quote 属性，Replyer 侧看不到 —— 两边信息不对称。
+func TestTargetMessageBlockQuoteLine(t *testing.T) {
+	got := TargetMessageBlock("小明", "m-1", "今天好热", "q-1", "q-2")
+	if !strings.Contains(got, "- quote=q-1,q-2") {
+		t.Errorf("缺少 quote 行，实际 %q", got)
+	}
+	// quote 行必须在「发言内容」之前（参考实现的 target_lines 顺序）。
+	if qi, ci := strings.Index(got, "- quote="), strings.Index(got, "- 发言内容："); qi > ci {
+		t.Errorf("quote 行应在发言内容之前（quote=%d, content=%d）", qi, ci)
+	}
+	// 没有引用时整行省略。
+	if got := TargetMessageBlock("小明", "m-1", "今天好热"); strings.Contains(got, "- quote=") {
+		t.Errorf("无引用时不该有 quote 行：%q", got)
+	}
+	// 空 ID 与重复 ID 都跳过。
+	got = TargetMessageBlock("小明", "m-1", "x", "q-1", "", "q-1", "  ")
+	if !strings.Contains(got, "- quote=q-1\n") {
+		t.Errorf("空/重复 ID 应被过滤，实际 %q", got)
+	}
+	// 全空时整行省略，不能留下一个空的 `- quote=`。
+	if got := TargetMessageBlock("小明", "m-1", "x", "", "  "); strings.Contains(got, "- quote=") {
+		t.Errorf("全空时不该有 quote 行：%q", got)
+	}
+	// 自己发言那条分支也要有。
+	got = SelfTargetMessageBlock("木木", "m-2", "我刚说的", "q-9")
+	if !strings.Contains(got, "- quote=q-9") {
+		t.Errorf("自己发言分支也应有 quote 行：%q", got)
 	}
 }
 

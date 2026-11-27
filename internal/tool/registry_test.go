@@ -1,6 +1,6 @@
 package tool
 
-// 本文件覆盖工具注册表：注册、查找、可见性过滤、执行与 panic 恢复。
+// 本文件覆盖工具注册表：注册、查找、定义导出、执行与 panic 恢复。
 
 import (
 	"context"
@@ -10,10 +10,9 @@ import (
 
 // stubTool 是一个可配置的最小工具实现，供注册表测试使用。
 type stubTool struct {
-	name    string
-	visible bool
-	exec    func(ctx context.Context, inv Invocation, rt Runtime) (Result, error)
-	desc    string
+	name string
+	exec func(ctx context.Context, inv Invocation, rt Runtime) (Result, error)
+	desc string
 }
 
 func (s *stubTool) Name() string        { return s.name }
@@ -21,7 +20,6 @@ func (s *stubTool) Description() string { return s.desc }
 func (s *stubTool) Schema() map[string]any {
 	return objectSchema(map[string]any{"x": map[string]any{"type": "string"}}, []string{"x"})
 }
-func (s *stubTool) Visible(Availability) bool { return s.visible }
 func (s *stubTool) Execute(ctx context.Context, inv Invocation, rt Runtime) (Result, error) {
 	if s.exec != nil {
 		return s.exec(ctx, inv, rt)
@@ -29,18 +27,18 @@ func (s *stubTool) Execute(ctx context.Context, inv Invocation, rt Runtime) (Res
 	return TextResult("ok"), nil
 }
 
-func newStub(name string, visible bool) *stubTool {
-	return &stubTool{name: name, visible: visible, desc: name + " 的说明"}
+func newStub(name string) *stubTool {
+	return &stubTool{name: name, desc: name + " 的说明"}
 }
 
 // TestRegistryRegisterDuplicate 防的是「同名工具覆盖掉已有实现」：
 // 后注册的静默生效会让内置工具被意外替换。
 func TestRegistryRegisterDuplicate(t *testing.T) {
 	r := NewRegistry()
-	if err := r.Register(newStub("reply", true)); err != nil {
+	if err := r.Register(newStub("reply")); err != nil {
 		t.Fatalf("首次注册失败: %v", err)
 	}
-	err := r.Register(newStub("reply", true))
+	err := r.Register(newStub("reply"))
 	if err == nil {
 		t.Fatal("重复注册同名工具应报错")
 	}
@@ -55,7 +53,7 @@ func TestRegistryRegisterDuplicate(t *testing.T) {
 // TestRegistryRegisterEmptyName 校验空名工具被拒绝。
 func TestRegistryRegisterEmptyName(t *testing.T) {
 	r := NewRegistry()
-	if err := r.Register(newStub("", true)); err == nil {
+	if err := r.Register(newStub("")); err == nil {
 		t.Fatal("空工具名应报错")
 	}
 	if len(r.Names()) != 0 {
@@ -66,7 +64,7 @@ func TestRegistryRegisterEmptyName(t *testing.T) {
 // TestRegistryGet 校验按名字取工具的成功与失败。
 func TestRegistryGet(t *testing.T) {
 	r := NewRegistry()
-	r.MustRegister(newStub("reply", true))
+	r.MustRegister(newStub("reply"))
 
 	got, ok := r.Get("reply")
 	if !ok || got == nil || got.Name() != "reply" {
@@ -82,7 +80,7 @@ func TestRegistryGet(t *testing.T) {
 func TestRegistryNamesKeepOrder(t *testing.T) {
 	r := NewRegistry()
 	for _, name := range []string{"reply", "wait", "stop", "query_memory"} {
-		r.MustRegister(newStub(name, true))
+		r.MustRegister(newStub(name))
 	}
 
 	want := []string{"reply", "wait", "stop", "query_memory"}
@@ -102,28 +100,26 @@ func TestRegistryNamesKeepOrder(t *testing.T) {
 		t.Error("Names() 应返回副本，外部修改不应影响注册表")
 	}
 
-	sorted := r.SortedNames()
-	wantSorted := []string{"query_memory", "reply", "stop", "wait"}
-	for i := range wantSorted {
-		if sorted[i] != wantSorted[i] {
-			t.Fatalf("SortedNames() = %v，期望 %v", sorted, wantSorted)
-		}
-	}
 }
 
-// TestRegistryDefinitionsFiltersInvisible 防的是「不该暴露的工具被模型看见」，
-// 模型调用不存在的工具会白掉一轮。
-func TestRegistryDefinitionsFiltersInvisible(t *testing.T) {
+// TestRegistryDefinitionsReturnsAllRegistered 守住「注册即全部暴露」这个新语义。
+//
+// 以前这里断言的是「不可见的工具被过滤掉」，而 6 个生产工具全部 return true，
+// 那条断言只在测试里成立、在生产里永远不触发。现在语义简化成注册即可见，
+// 测试要守的是另一半：不能悄悄漏掉某个已注册工具 ——
+// 模型看不见一个已注册的工具，等于它白注册。
+func TestRegistryDefinitionsReturnsAllRegistered(t *testing.T) {
 	r := NewRegistry()
-	r.MustRegister(newStub("always", true))
-	r.MustRegister(newStub("never", false))
+	r.MustRegister(newStub("always"))
+	r.MustRegister(newStub("also"))
 
-	defs := r.Definitions(Availability{IsGroup: true, GroupID: "g1"})
-	if len(defs) != 1 {
-		t.Fatalf("Definitions() 返回 %d 项，期望 1 项（不可见的应被过滤）", len(defs))
+	defs := r.Definitions()
+	if len(defs) != 2 {
+		t.Fatalf("Definitions() 返回 %d 项，期望 2 项（注册即全部返回）", len(defs))
 	}
-	if defs[0].Function.Name != "always" {
-		t.Errorf("可见工具名 = %q，期望 %q", defs[0].Function.Name, "always")
+	if defs[0].Function.Name != "always" || defs[1].Function.Name != "also" {
+		t.Errorf("工具名 = %q, %q，期望 always, also（顺序必须与注册顺序一致）",
+			defs[0].Function.Name, defs[1].Function.Name)
 	}
 	if defs[0].Type != "function" {
 		t.Errorf("工具类型 = %q，期望 %q", defs[0].Type, "function")
@@ -136,44 +132,12 @@ func TestRegistryDefinitionsFiltersInvisible(t *testing.T) {
 	}
 }
 
-// TestRegistryDefinitionsRespectAvailability 校验 Visible 真的拿到了场景信息。
-func TestRegistryDefinitionsRespectAvailability(t *testing.T) {
-	var seen Availability
-	r := NewRegistry()
-	r.MustRegister(&availabilityTool{name: "group_only", groupOnly: true, seen: &seen})
-
-	av := Availability{SessionID: "s1", IsGroup: true, GroupID: "g1", UserID: "u1", Platform: "qq"}
-	if defs := r.Definitions(av); len(defs) != 1 {
-		t.Fatalf("群聊场景应可见，实际 %d 项", len(defs))
+// TestRegistryDefinitionsEmpty 校验空注册表返回空切片而不是 nil：
+// 调用方（loop.go）会用 len(tools) == 0 决定要不要清空请求里的 Tools。
+func TestRegistryDefinitionsEmpty(t *testing.T) {
+	if defs := NewRegistry().Definitions(); len(defs) != 0 {
+		t.Errorf("空注册表 Definitions() 返回 %d 项，期望 0 项", len(defs))
 	}
-	if seen.SessionID != "s1" || !seen.IsGroup || seen.GroupID != "g1" || seen.Platform != "qq" {
-		t.Errorf("Visible 收到的场景 = %+v，期望与传入一致", seen)
-	}
-
-	av.IsGroup = false
-	if defs := r.Definitions(av); len(defs) != 0 {
-		t.Errorf("私聊场景应不可见，实际 %d 项", len(defs))
-	}
-}
-
-// availabilityTool 是「只在群聊可见」的假工具。
-type availabilityTool struct {
-	name      string
-	groupOnly bool
-	seen      *Availability
-}
-
-func (a *availabilityTool) Name() string        { return a.name }
-func (a *availabilityTool) Description() string { return "按场景可见" }
-func (a *availabilityTool) Schema() map[string]any {
-	return objectSchema(nil, nil)
-}
-func (a *availabilityTool) Visible(av Availability) bool {
-	*a.seen = av
-	return !a.groupOnly || av.IsGroup
-}
-func (a *availabilityTool) Execute(context.Context, Invocation, Runtime) (Result, error) {
-	return TextResult("ok"), nil
 }
 
 // TestRegistryExecuteUnknownTool 校验未知工具返回错误结果而不是静默成功。
@@ -196,8 +160,7 @@ func TestRegistryExecuteUnknownTool(t *testing.T) {
 func TestRegistryExecutePanicRecovered(t *testing.T) {
 	r := NewRegistry()
 	r.MustRegister(&stubTool{
-		name:    "boom",
-		visible: true,
+		name: "boom",
 		exec: func(context.Context, Invocation, Runtime) (Result, error) {
 			panic("模拟炸了")
 		},
@@ -222,8 +185,7 @@ func TestRegistryExecutePanicRecovered(t *testing.T) {
 func TestRegistryExecuteSuccess(t *testing.T) {
 	r := NewRegistry()
 	r.MustRegister(&stubTool{
-		name:    "ok",
-		visible: true,
+		name: "ok",
 		exec: func(_ context.Context, inv Invocation, _ Runtime) (Result, error) {
 			return TextResult("收到参数 " + string(inv.Arguments)), nil
 		},
@@ -241,34 +203,18 @@ func TestRegistryExecuteSuccess(t *testing.T) {
 	}
 }
 
-// TestRegistryBuildToolsDescription 校验提示词里的工具说明。
-func TestRegistryBuildToolsDescription(t *testing.T) {
-	r := NewRegistry()
-	if got := r.BuildToolsDescription(Availability{}); got != "" {
-		t.Errorf("空注册表应返回空串，实际 %q", got)
-	}
-
-	r.MustRegister(newStub("reply", true))
-	r.MustRegister(newStub("hidden", false))
-	got := r.BuildToolsDescription(Availability{})
-	want := "- reply: reply 的说明"
-	if got != want {
-		t.Errorf("BuildToolsDescription() = %q，期望 %q", got, want)
-	}
-}
-
 // TestRegistryMustRegisterPanics 校验内置工具注册失败时会 panic，
 // 启动阶段应该当场暴露而不是静默少一个工具。
 func TestRegistryMustRegisterPanics(t *testing.T) {
 	r := NewRegistry()
-	r.MustRegister(newStub("reply", true))
+	r.MustRegister(newStub("reply"))
 
 	defer func() {
 		if recover() == nil {
 			t.Error("重复注册应 panic")
 		}
 	}()
-	r.MustRegister(newStub("reply", true))
+	r.MustRegister(newStub("reply"))
 }
 
 // TestResultHelpers 校验结果构造辅助函数。
