@@ -58,12 +58,6 @@ func TestModelLookup(t *testing.T) {
 		t.Errorf("错误信息 = %q，期望包含模型名", err.Error())
 	}
 
-	if !c.HasModel("m2") {
-		t.Error("HasModel(m2) 应为 true")
-	}
-	if c.HasModel("nope") {
-		t.Error("HasModel(nope) 应为 false")
-	}
 }
 
 // TestTaskLookupAllNames 校验每个任务名都映射到正确的配置节。

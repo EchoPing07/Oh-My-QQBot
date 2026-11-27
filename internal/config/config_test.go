@@ -53,7 +53,6 @@ func TestDefaultKeyValues(t *testing.T) {
 		{"qq.reconnect_delay_sec", c.QQ.ReconnectDelaySec, 5.0},
 		{"chat.max_context_size", c.Chat.MaxContextSize, 40},
 		{"chat.max_private_context_size", c.Chat.MaxPrivateContextSize, 60},
-		{"chat.timing.max_consecutive_wait_count", c.Chat.Timing.MaxConsecutiveWaitCount, 3},
 		{"response.max_split_num", c.Response.MaxSplitNum, 3},
 		{"web.enabled", c.Web.Enabled, true},
 		{"web.host", c.Web.Host, "127.0.0.1"},
@@ -343,6 +342,35 @@ func TestModelIsVisual(t *testing.T) {
 		c.LLM.Tasks.Planner.Models = []string{"不存在的模型"}
 		if c.ModelIsVisual(TaskPlanner) {
 			t.Error("查不到模型时应返回 false")
+		}
+	})
+
+	// 多模型混杂时必须整体判否。
+	//
+	// 为什么这条重要：请求按策略（balance/random/sequential）每次挑一个真正发送，
+	// 只检查首选模型的话，轮到纯文本模型时 image_url 照样被发出去 → 服务端 400
+	// → 整轮思考失败。表现是「有时候收到图就不回话」，而且随机复现。
+	t.Run("候选里混有纯文本模型时整体判否", func(t *testing.T) {
+		c := Default()
+		c.LLM.Models = []ModelConfig{
+			{Name: "vlm", Visual: true},
+			{Name: "text", Visual: false},
+		}
+		c.LLM.Tasks.Planner.Models = []string{"vlm", "text"}
+		if c.ModelIsVisual(TaskPlanner) {
+			t.Error("只要有一个候选模型不支持图片，就必须整体判否")
+		}
+	})
+
+	t.Run("全部候选都是视觉模型才判真", func(t *testing.T) {
+		c := Default()
+		c.LLM.Models = []ModelConfig{
+			{Name: "vlm-a", Visual: true},
+			{Name: "vlm-b", Visual: true},
+		}
+		c.LLM.Tasks.Planner.Models = []string{"vlm-a", "vlm-b"}
+		if !c.ModelIsVisual(TaskPlanner) {
+			t.Error("全部候选都 visual=true 时应判定为多模态")
 		}
 	})
 }
@@ -833,5 +861,134 @@ func TestBuildAuthHeaderValue(t *testing.T) {
 				t.Errorf("BuildAuthHeaderValue(%q) = %q，期望 %q", tc.prefix, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestValidateKeywordRulesChineseNamedGroup 守「中文命名组」的友好报错。
+//
+// Go 的 regexp 只接受 ASCII 组名，而参考实现（Python）的文档示例用
+// (?P<中文>...) —— 用户照抄过来必然编译失败。
+// 通用错误信息是 "invalid named capture"，完全指不到出路，
+// 所以必须换成一句能照着改的提示。
+func TestValidateKeywordRulesChineseNamedGroup(t *testing.T) {
+	cfg := Default()
+	cfg.Keyword.Rules = []KeywordRule{
+		{
+			Regex:    []string{`叫我(?P<称呼>.{1,4})就行`},
+			Reaction: "对方希望你叫他[称呼]",
+		},
+	}
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("中文命名组应当被拒绝（Go 的正则不支持）")
+	}
+
+	msg := err.Error()
+	// 必须告诉用户怎么改，而不只是「无效」。
+	if !strings.Contains(msg, "非 ASCII") && !strings.Contains(msg, "英文组名") {
+		t.Errorf("错误信息应说明是组名语言问题，实际 = %q", msg)
+	}
+	if !strings.Contains(msg, "未命名组") {
+		t.Errorf("错误信息应给出改法（改用未命名组），实际 = %q", msg)
+	}
+	// 仍要指到具体第几条，否则几十条规则里无法定位。
+	if !strings.Contains(msg, "keyword.rules[0]") {
+		t.Errorf("错误信息应指到具体规则下标，实际 = %q", msg)
+	}
+}
+
+// TestValidateModels 守「模型名唯一 + 标识符非空」这两条启动期校验。
+//
+// 为什么值得单独报错而不是放行：
+//   - 重名：模型名是任务绑定的唯一键，ResolveModels 会取到另一个模型
+//     （可能根本不支持工具调用），现象只是「机器人行为突然变差」；
+//   - 空 identifier：会发出 `"model": ""` 的请求，服务端 400，
+//     整轮思考失败，而且错误来自服务端、看不出是配置问题。
+func TestValidateModels(t *testing.T) {
+	t.Run("重名报错", func(t *testing.T) {
+		c := Default()
+		c.LLM.Models = []ModelConfig{
+			{Name: "same", ModelIdentifier: "a"},
+			{Name: "same", ModelIdentifier: "b"},
+		}
+		err := c.Validate()
+		if err == nil {
+			t.Fatal("重名模型应校验失败")
+		}
+		if !strings.Contains(err.Error(), "重名") {
+			t.Errorf("错误信息应提到重名，实际: %v", err)
+		}
+	})
+
+	t.Run("空标识符报错", func(t *testing.T) {
+		c := Default()
+		c.LLM.Models = []ModelConfig{{Name: "m1", ModelIdentifier: "  "}}
+		err := c.Validate()
+		if err == nil {
+			t.Fatal("空 model_identifier 应校验失败")
+		}
+		if !strings.Contains(err.Error(), "model_identifier") {
+			t.Errorf("错误信息应提到 model_identifier，实际: %v", err)
+		}
+	})
+
+	t.Run("正常配置通过", func(t *testing.T) {
+		c := Default()
+		c.LLM.Models = []ModelConfig{{Name: "m1", ModelIdentifier: "glm-5.3"}}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("合法配置不应失败: %v", err)
+		}
+	})
+}
+
+// TestValidateClampsTypingSpeed 守 typing_speed 按参考实现钳到 [0,2]。
+//
+// 参考 official_configs.py:4517-4521 是 `ge=0, le=2`。
+// 不钳上限的后果：typing_speed=10 时 100 个汉字的回复要等 300 秒，
+// 看起来像卡死，而配置里那个数字是「用户以为自己调快/调慢了」。
+func TestValidateClampsTypingSpeed(t *testing.T) {
+	c := Default()
+	c.Response.TypingSpeed = 10
+	if err := c.Validate(); err != nil {
+		t.Fatalf("校验失败: %v", err)
+	}
+	if c.Response.TypingSpeed != 2 {
+		t.Errorf("typing_speed 上限应钳到 2，实际 %v", c.Response.TypingSpeed)
+	}
+
+	c = Default()
+	c.Response.TypingSpeed = -3
+	if err := c.Validate(); err != nil {
+		t.Fatalf("校验失败: %v", err)
+	}
+	if c.Response.TypingSpeed != 0 {
+		t.Errorf("typing_speed 下限应钳到 0，实际 %v", c.Response.TypingSpeed)
+	}
+}
+
+// TestFastTaskFallsBackToUtils 守「fast 槽留空时回退 utils」。
+//
+// 参考实现的 fast_model 必须显式配置，我们不这么做（见 config.TaskFast 注释）：
+// 不配也能跑，配了就覆盖。这条测试防的是「回退逻辑被删掉后
+// judge 突然拿不到模型」。
+func TestFastTaskFallsBackToUtils(t *testing.T) {
+	c := Default()
+	c.LLM.Models = []ModelConfig{
+		{Name: "utils-m", ModelIdentifier: "u"},
+		{Name: "fast-m", ModelIdentifier: "f"},
+	}
+
+	// 未配置 fast → 回退 utils。
+	c.LLM.Tasks.Utils.Models = []string{"utils-m"}
+	c.LLM.Tasks.Fast.Models = nil
+	if got := c.ResolveModels(TaskFast); len(got) != 1 || got[0] != "utils-m" {
+		t.Errorf("fast 未配置时应回退 utils，实际 %v", got)
+	}
+
+	// 配置了 fast → 用 fast。
+	c.LLM.Tasks.Fast.Models = []string{"fast-m"}
+	if got := c.ResolveModels(TaskFast); len(got) != 1 || got[0] != "fast-m" {
+		t.Errorf("fast 配置后应用自己的模型，实际 %v", got)
 	}
 }

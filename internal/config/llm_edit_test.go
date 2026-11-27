@@ -10,6 +10,7 @@ package config
 // 所以这里的断言全部落在「引用完整性」上，而不只是「字段写进去了」。
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -417,5 +418,161 @@ func TestDeleteModelOnEmptyConfig(t *testing.T) {
 	cfg := Default()
 	if err := cfg.DeleteModel("whatever"); err == nil {
 		t.Error("空配置里删除模型应当报错")
+	}
+}
+
+// TestApplyProviderPatchPreservesExtraFields 守「网页保存厂商不会清空
+// default_headers / default_query」。
+//
+// 这两个字段只能在 config.toml 里写（WebUI 表单没有对应控件），
+// 而自建中转站往往正是靠它们才能鉴权。不继承的话，
+// 在网页上改一次厂商名或超时就会把映射表清空，
+// 症状是「保存了一下配置，模型全部 401」，且看不出是保存引起的。
+func TestApplyProviderPatchPreservesExtraFields(t *testing.T) {
+	c := Default()
+	if err := c.ApplyProviderPatch(ProviderPatch{
+		Name:     "relay",
+		BaseURL:  "http://relay.local/v1",
+		APIKey:   "sk-1",
+		AuthType: "bearer",
+	}); err != nil {
+		t.Fatalf("新增厂商失败: %v", err)
+	}
+	// 模拟用户手工在 toml 里加的 header / query。
+	for i := range c.LLM.Providers {
+		if c.LLM.Providers[i].Name == "relay" {
+			c.LLM.Providers[i].DefaultHeaders = map[string]string{"X-Org": "team-a"}
+			c.LLM.Providers[i].DefaultQuery = map[string]string{"api-version": "2024-01-01"}
+		}
+	}
+
+	// 网页上只改超时（APIKey 留空表示不改）。
+	if err := c.ApplyProviderPatch(ProviderPatch{
+		Name:     "relay",
+		Original: "relay",
+		BaseURL:  "http://relay.local/v1",
+		Timeout:  300,
+	}); err != nil {
+		t.Fatalf("修改厂商失败: %v", err)
+	}
+
+	var got *ProviderConfig
+	for i := range c.LLM.Providers {
+		if c.LLM.Providers[i].Name == "relay" {
+			got = &c.LLM.Providers[i]
+		}
+	}
+	if got == nil {
+		t.Fatal("厂商不见了")
+	}
+	if got.Timeout != 300 {
+		t.Errorf("超时 = %v，期望 300", got.Timeout)
+	}
+	if got.APIKey != "sk-1" {
+		t.Errorf("APIKey 被清空：%q", got.APIKey)
+	}
+	if got.DefaultHeaders["X-Org"] != "team-a" {
+		t.Errorf("default_headers 被清空：%v", got.DefaultHeaders)
+	}
+	if got.DefaultQuery["api-version"] != "2024-01-01" {
+		t.Errorf("default_query 被清空：%v", got.DefaultQuery)
+	}
+}
+// TestTaskOrderIncludesFast 守「fast 槽在 WebUI 任务列表里可见」。
+//
+// 这条防的是「配置声明了但界面上没有」：TasksConfig.Fast 在 struct 里、
+// 在 toml 里都能写，但如果 taskOrder 漏了它，模型页就永远不给它绑定入口。
+// 与 docs/align/00-module-map.md 记的 L5 是同一类问题。
+func TestTaskOrderIncludesFast(t *testing.T) {
+	order := TaskOrder()
+	var found bool
+	for _, name := range order {
+		if name == "fast" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("任务展示顺序里没有 fast：%v", order)
+	}
+
+	// 每个展示名都必须能解析到真实字段，否则保存会静默失败（byName 返回 nil）。
+	c := Default()
+	for _, name := range order {
+		if got := c.LLM.Tasks.byName(name); got == nil {
+			t.Errorf("任务 %q 在 taskOrder 里但没有对应字段（byName 返回 nil）", name)
+		}
+	}
+}
+// TestProviderViewHidesAuthHeaderPrefix 守「自定义鉴权头前缀不回显」。
+//
+// 这个字段常被用来存密钥的一部分（有些中转站把 key 直接拼在头里、
+// 不带前缀），所以与 APIKey 同性质：只告诉前端「配过了」，
+// 不回显值，保存时按「留空 = 保持原值」处理。
+func TestProviderViewHidesAuthHeaderPrefix(t *testing.T) {
+	c := Default()
+	c.LLM.Providers = []ProviderConfig{{
+		Name:             "relay",
+		BaseURL:          "http://relay.local/v1",
+		AuthType:         "header",
+		AuthHeaderName:   "X-Api-Key",
+		AuthHeaderPrefix: "Token supersecret",
+		APIKey:           "sk-1",
+	}}
+
+	view := c.LLMSnapshot()
+	if len(view.Providers) != 1 {
+		t.Fatalf("厂商数量 = %d", len(view.Providers))
+	}
+	pv := view.Providers[0]
+	if !pv.HasAuthHeaderPrefix {
+		t.Error("has_auth_header_prefix 应为 true（前缀已配置）")
+	}
+	if strings.Contains(pv.AuthHeaderName, "supersecret") {
+		t.Error("鉴权头前缀值不应出现在视图里")
+	}
+}
+
+// TestProviderPatchKeepsAuthFieldsWhenBlank 守「留空 = 不改」在
+// auth_header_name / auth_header_prefix / auth_query_name 上同样成立。
+//
+// 前端不回显前缀，所以用户保存一次别的字段就会把前缀写成空串 ——
+// 不清洗的话表现是「改了个超时，鉴权突然 401」。
+func TestProviderPatchKeepsAuthFieldsWhenBlank(t *testing.T) {
+	c := Default()
+	c.LLM.Providers = []ProviderConfig{{
+		Name:             "relay",
+		BaseURL:          "http://relay.local/v1",
+		AuthType:         "header",
+		AuthHeaderName:   "X-Api-Key",
+		AuthHeaderPrefix: "Token abc",
+		AuthQueryName:    "key",
+	}}
+
+	if err := c.ApplyProviderPatch(ProviderPatch{
+		Original:  "relay",
+		Name:      "relay",
+		BaseURL:   "http://relay.local/v1",
+		Timeout:   300,
+		AuthType:  "header",
+		APIKey:    "",  // 留空 = 不改
+	}); err != nil {
+		t.Fatalf("修改厂商失败: %v", err)
+	}
+
+	got, err := c.Provider("relay")
+	if err != nil {
+		t.Fatalf("查厂商失败: %v", err)
+	}
+	if got.AuthHeaderName != "X-Api-Key" {
+		t.Errorf("auth_header_name 被清空：%q", got.AuthHeaderName)
+	}
+	if got.AuthHeaderPrefix != "Token abc" {
+		t.Errorf("auth_header_prefix 被清空：%q", got.AuthHeaderPrefix)
+	}
+	if got.AuthQueryName != "key" {
+		t.Errorf("auth_query_name 被清空：%q", got.AuthQueryName)
+	}
+	if got.Timeout != 300 {
+		t.Errorf("timeout = %d，期望 300", got.Timeout)
 	}
 }

@@ -5,7 +5,6 @@ package config
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -29,6 +28,7 @@ type Config struct {
 	Emoji       EmojiConfig       `toml:"emoji"`
 	Learning    LearningConfig    `toml:"learning"`
 	Keyword     KeywordConfig     `toml:"keyword"`
+	Visual      VisualConfig      `toml:"visual"`
 }
 
 // MemoryConfig 是长期记忆配置。
@@ -101,6 +101,26 @@ type LearningConfig struct {
 	MinMessages int `toml:"min_messages"`
 	// ExpressionMaxUsed 是注入给 Replyer 的表达条数上限。
 	ExpressionMaxUsed int `toml:"expression_max_used"`
+
+	// LearningBlacklist 是**不学习其发言**的用户（按平台 + 用户 ID 精确匹配）。
+	//
+	// 对应参考实现 official_configs.py:4100-4105 的 LearningBlacklistUser，
+	// 以及 expression_learner.py:700-716 的过滤：按**来源消息的真实用户**
+	// 逐条过滤，不是把整批丢掉 —— 一批 100 条里某人说了 3 条，
+	// 只跳过那 3 条，其余照常学。
+	//
+	// 为什么需要：群里有人明确不想被机器人学说话方式（或者被学去
+	// 复读会很尴尬）。没有这个开关时，唯一办法是关掉整个学习功能。
+	LearningBlacklist []LearningBlacklistUser `toml:"learning_blacklist"`
+}
+
+// LearningBlacklistUser 是一个「不学他说话」的用户。
+//
+// Platform 与 UserID 都必须精确匹配 —— 不同平台的用户 ID 可能撞号，
+// 只按 UserID 匹配会把另一个平台的同号用户也屏蔽掉。
+type LearningBlacklistUser struct {
+	Platform string `toml:"platform"`
+	UserID   string `toml:"user_id"`
 }
 
 // KeywordRule 是一条关键词反应规则。
@@ -133,6 +153,35 @@ type BotConfig struct {
 	AliasNames []string `toml:"alias_names"`
 }
 
+// PersonalityProfile 是一套可切换的人设快照。
+//
+// 对应参考实现 `PersonalityProfile`（official_configs.py:147-167）：
+// 人设不是单个字段，而是一整套（人格 / 行为风格 / 表达风格 /
+// 群聊与私聊提示词 / 备用表达风格与概率）。
+//
+// 为什么必须整套存：这些字段是互相配合的。只存 personality 再切回来时
+// 会留下「上一套的行为风格 + 这一套的人格」这种自相矛盾的组合，
+// 而那种组合不会报错，只会让机器人性格变得莫名其妙。
+type PersonalityProfile struct {
+	Name string `toml:"name"`
+	// Personality 是机器人的身份设定。
+	Personality string `toml:"personality"`
+	// BehaviorStyle 是 Planner 使用的行动准则。
+	BehaviorStyle string `toml:"behavior_style"`
+	// ReplyStyle 是平时说话的风格。
+	ReplyStyle string `toml:"reply_style"`
+	// GroupChatPrompt / PrivateChatPrompt 是群聊/私聊的额外注意事项。
+	//
+	// 它们在 Chat.Style 里，但属于「人设」的一部分 ——
+	// 参考的 PersonalityProfile 就包含这两项（official_configs.py:160-163）。
+	GroupChatPrompt   string `toml:"group_chat_prompt"`
+	PrivateChatPrompt string `toml:"private_chat_prompt"`
+	// MultipleReplyStyle 是备用表达风格，触发后只影响本次回复。
+	MultipleReplyStyle []string `toml:"multiple_reply_style"`
+	// MultipleProbability 是随机启用备用风格的概率。
+	MultipleProbability float64 `toml:"multiple_probability"`
+}
+
 // PersonalityConfig 是人格配置。
 type PersonalityConfig struct {
 	// Personality 是机器人的身份设定。
@@ -145,6 +194,114 @@ type PersonalityConfig struct {
 	MultipleReplyStyle []string `toml:"multiple_reply_style"`
 	// MultipleProbability 是随机启用备用风格的概率。
 	MultipleProbability float64 `toml:"multiple_probability"`
+
+	// Profiles 是备选人设库，由 WebUI 保存与切换。
+	//
+	// 对应参考实现 official_configs.py:174-175 的 `profiles`。
+	// 运行期**不读**它 —— 实际生效的始终是上面那几个字段；
+	// 切换人设 = 把库里的某一套写进上面几个字段。
+	// 这样运行时只有一条读取路径，「切没切成功」一目了然。
+	Profiles []PersonalityProfile `toml:"profiles"`
+	// SelectedProfile 是当前人设名（仅用于界面显示「现在用哪一套」）。
+	//
+	// 空串表示「当前字段不是从人设库来的」（用户手改过或刚装上）。
+	// 它是展示用的元信息，**不参与任何运行期决策**。
+	SelectedProfile string `toml:"selected_profile"`
+}
+
+// ApplyPersonalityProfile 把库里某一套人设写进运行时字段。
+//
+// 参考实现的 WebUI 切换走「保存后热重载」；我们这里是一个纯函数，
+// 由 WebUI 的保存路径调用（保存 = 切换）。
+//
+// 返回错误而不是静默不做事：人设名拼错时静默成功会让用户
+// 以为切换生效了，而实际行为一点没变（AGENTS 第 50 条同款）。
+func (c *Config) ApplyPersonalityProfile(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("人设名不能为空")
+	}
+	for _, p := range c.Personality.Profiles {
+		if strings.TrimSpace(p.Name) != name {
+			continue
+		}
+		c.Personality.Personality = p.Personality
+		c.Personality.BehaviorStyle = p.BehaviorStyle
+		c.Personality.ReplyStyle = p.ReplyStyle
+		c.Personality.MultipleReplyStyle = append([]string(nil), p.MultipleReplyStyle...)
+		c.Personality.MultipleProbability = p.MultipleProbability
+		// 群/私聊提示词也一起切回去 —— 否则换了人设但语气约束还是旧的。
+		if p.GroupChatPrompt != "" {
+			c.Chat.Style.GroupChatPrompt = p.GroupChatPrompt
+		}
+		if p.PrivateChatPrompt != "" {
+			c.Chat.Style.PrivateChatPrompt = p.PrivateChatPrompt
+		}
+		c.Personality.SelectedProfile = name
+		return nil
+	}
+	return fmt.Errorf("人设 %q 不存在", name)
+}
+
+// SavePersonalityProfile 把当前人设字段存成库里的一套（按名字覆盖或新增）。
+//
+// 与 ApplyPersonalityProfile 互为反向操作：一个「读出来用」，一个「存进去」。
+func (c *Config) SavePersonalityProfile(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("人设名不能为空")
+	}
+	snapshot := PersonalityProfile{
+		Name:                name,
+		Personality:         c.Personality.Personality,
+		BehaviorStyle:       c.Personality.BehaviorStyle,
+		ReplyStyle:          c.Personality.ReplyStyle,
+		MultipleReplyStyle:  append([]string(nil), c.Personality.MultipleReplyStyle...),
+		MultipleProbability: c.Personality.MultipleProbability,
+		GroupChatPrompt:     c.Chat.Style.GroupChatPrompt,
+		PrivateChatPrompt:   c.Chat.Style.PrivateChatPrompt,
+	}
+
+	for i := range c.Personality.Profiles {
+		if strings.TrimSpace(c.Personality.Profiles[i].Name) == name {
+			c.Personality.Profiles[i] = snapshot
+			c.Personality.SelectedProfile = name
+			return nil
+		}
+	}
+	c.Personality.Profiles = append(c.Personality.Profiles, snapshot)
+	c.Personality.SelectedProfile = name
+	return nil
+}
+
+// DeletePersonalityProfile 从库里删掉一套人设。
+//
+// 正在使用的那套**允许删**，但不改当前字段 —— 删掉的是「库里的备份」，
+// 当前生效的人设不受影响。这样「先删再改」不会因为顺序问题丢失内容，
+// 代价是删完之后 SelectedProfile 指向一个不存在的人设，
+// 所以删当前那套时顺手清掉 SelectedProfile（它只是展示用的元信息）。
+func (c *Config) DeletePersonalityProfile(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("人设名不能为空")
+	}
+	kept := make([]PersonalityProfile, 0, len(c.Personality.Profiles))
+	found := false
+	for _, p := range c.Personality.Profiles {
+		if strings.TrimSpace(p.Name) == name {
+			found = true
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if !found {
+		return fmt.Errorf("人设 %q 不存在", name)
+	}
+	c.Personality.Profiles = kept
+	if strings.TrimSpace(c.Personality.SelectedProfile) == name {
+		c.Personality.SelectedProfile = ""
+	}
+	return nil
 }
 
 // ChatConfig 是聊天行为配置。
@@ -153,6 +310,19 @@ type ChatConfig struct {
 	MaxContextSize int `toml:"max_context_size"`
 	// MaxPrivateContextSize 是私聊上下文数量。
 	MaxPrivateContextSize int `toml:"max_private_context_size"`
+
+	// UseTokenLimit 开启后按「模型返回的输入 token 数」触发裁切，
+	// 而不是按消息条数。对齐参考实现 official_configs.py:889。
+	//
+	// 为什么需要它：条数是粗粒度代理指标，同样 40 条消息可能是
+	// 几百 token（短句刷屏）也可能是几万 token（长文 + 图片描述）。
+	// 按条数裁切会让前者裁得太早、后者爆上下文。
+	UseTokenLimit bool `toml:"use_token_limit"`
+	// MaxContextTokens 是群聊的 token 上限。UseTokenLimit 打开时生效。
+	MaxContextTokens int `toml:"max_context_tokens"`
+	// PrivateUseTokenLimit / PrivateMaxContextTokens 是私聊版本。
+	PrivateUseTokenLimit    bool `toml:"private_use_token_limit"`
+	PrivateMaxContextTokens int  `toml:"private_max_context_tokens"`
 	// EnableReplyAt 允许回复时 @ 用户。
 	EnableReplyAt bool `toml:"enable_reply_at"`
 	// Timing 是回复时机配置。
@@ -170,27 +340,45 @@ type ReplyTimingConfig struct {
 	// TalkValue 是群聊发言频率，0 更安静，1 按正常频率。
 	TalkValue float64 `toml:"talk_value"`
 	// PrivateTalkValue 是私聊发言频率。
+	//
+	// **参考实现 1.4.8 已删除这个字段**（official_configs.py 里
+	// `private_talk_value` 全文零命中），改用 PrivateReplyPaused +
+	// PrivateReplyPauseRules 表达「私聊要不要回」。
+	//
+	// 我们保留它是因为删掉会改变现有部署的行为（private_talk_value=0
+	// 表达「私聊完全不回」，语义上等价于 paused）。两种表达并存时
+	// **paused 优先**：那才是用户在新版界面里能改到的那个开关。
 	PrivateTalkValue float64 `toml:"private_talk_value"`
+
+	// PrivateReplyPaused 开启后私聊只接收消息并维护历史，不进入思考。
+	//
+	// 对应参考 official_configs.py:675-682 的 `private_reply_paused`：
+	// 「开启后私聊只接收消息并维护历史，不进入思考；单个私聊可通过
+	// 暂停规则覆盖此设置」。
+	//
+	// 语义与 private_talk_value=0 的区别：那个是「按概率抽签，抽不中就闭嘴」，
+	// 这个是**明确的开关**——用户想「让它安静一会儿」时不该靠调概率赌。
+	PrivateReplyPaused bool `toml:"private_reply_paused"`
+
+	// PrivateReplyPauseRules 是按具体私聊覆盖全局暂停设置。
+	//
+	// 对应参考 official_configs.py:684-701 的 `private_reply_pause_rules`。
+	PrivateReplyPauseRules []PrivateReplyPauseRule `toml:"private_reply_pause_rules"`
+
+	// TalkRuleGroups 是动态发言频率规则组。
+	//
+	// 对应参考 official_configs.py:731-745 的 `talk_rule_groups`。
+	// 1.4.3 的主要功能：「支持创建、复制和切换动态发言规则组，
+	// 可单独关闭组内规则」。匹配算法在 internal/config/talkrules.go。
+	TalkRuleGroups TalkRuleGroups `toml:"talk_rule_groups"`
 
 	// MentionedBotReply 开启后提到机器人名字更容易回复。
 	MentionedBotReply bool `toml:"mentioned_bot_reply"`
 	// InevitableAtReply 开启后被 @ 时尽量回复。
 	InevitableAtReply bool `toml:"inevitable_at_reply"`
 
-	// ReplyTriggerMode 是回复触发模式：frequency / dynamic。
-	ReplyTriggerMode string `toml:"reply_trigger_mode"`
-
 	// PlannerInterruptMaxConsecutiveCount 是思考时来新消息最多重新思考多少次。
 	PlannerInterruptMaxConsecutiveCount int `toml:"planner_interrupt_max_consecutive_count"`
-
-	// MaxConsecutiveWaitCount 是 Planner 最多连续调用 wait 多少次。
-	MaxConsecutiveWaitCount int `toml:"max_consecutive_wait_count"`
-
-	// 空闲退避。
-	NoActionBackoffBaseSeconds   float64 `toml:"no_action_backoff_base_seconds"`
-	NoActionBackoffCapSeconds    float64 `toml:"no_action_backoff_cap_seconds"`
-	NoActionBackoffStartCount    int     `toml:"no_action_backoff_start_count"`
-	NoActionBackoffBypassPending int     `toml:"no_action_backoff_bypass_pending_count"`
 }
 
 // ReplyStyleConfig 是「怎么回复」的配置。
@@ -267,6 +455,33 @@ type ModelConfig struct {
 	// PriceIn / PriceOut 用于花费统计，单位元 / M token。
 	PriceIn  float64 `toml:"price_in"`
 	PriceOut float64 `toml:"price_out"`
+	// CachePriceIn 是「命中上游 prompt 缓存」那一部分输入 token 的单价。
+	//
+	// 对应参考实现 model_configs.py:285-293 的 cache_price_in：
+	// 它**允许为 0**，语义是「缓存命中免费」，与「未配置」是两件事。
+	// 所以这里用指针：nil = 没配（按 PriceIn 计），0 = 明确免费。
+	//
+	// 为什么必须有这个字段：没有它的时候我们只能拿 PriceIn 的一半去估，
+	// 而主流服务商的缓存命中价差异很大（DeepSeek/Anthropic 约 10%、
+	// OpenAI 约 50%），估低了会让人以为缓存很省钱而一直用。
+	CachePriceIn *float64 `toml:"cache_price_in"`
+	// SendTemperature 控制请求体里是否带 temperature。
+	//
+	// 对应参考实现的 send_temperature（默认 true）。有些推理模型
+	// （o1 系列、部分中转端点）收到 temperature 直接 400，
+	// 而它们本来也不允许调温度 —— 这条开关就是给它们用的。
+	// 指针：nil = 默认发送。
+	SendTemperature *bool `toml:"send_temperature"`
+	// ReasoningParseMode 决定怎么从响应里取推理内容。
+	//
+	// 取值对齐参考实现 model_configs.py:19-25：
+	//   auto       —— 有原生 reasoning_content 用原生，否则尝试 think 标签
+	//   native     —— 只认原生字段
+	//   think_tag  —— 只从正文里的「思考」块抽
+	//   none       —— 全部丢弃（推理模型把 max_tokens 花在思考上、正文为空时，
+	//                 把它关掉反而能拿到正文）
+	// 留空等于 auto。
+	ReasoningParseMode string `toml:"reasoning_parse_mode"`
 }
 
 // TaskModelConfig 是单个任务的模型绑定。
@@ -291,6 +506,11 @@ type TasksConfig struct {
 	Learner   TaskModelConfig `toml:"learner"`
 	VLM       TaskModelConfig `toml:"vlm"`
 	Embedding TaskModelConfig `toml:"embedding"`
+	// Fast 是「便宜、要快」的任务槽，对应参考实现的 fast_model。
+	//
+	// 留空时回退 utils（见 ResolveModels），所以老配置不用改也能启动。
+	// 挂载点：动作判断器（judge）与后续的 LLM 断句。
+	Fast TaskModelConfig `toml:"fast"`
 }
 
 // QQConfig 是 QQ 官方机器人适配配置。
@@ -307,8 +527,37 @@ type QQConfig struct {
 	Intents int `toml:"intents"`
 	// UnifiedAccountID 是统一账号 ID，非空时聊天流按此归属。
 	UnifiedAccountID string `toml:"unified_account_id"`
-	// AssignAdminIDs 是允许执行绑定命令的用户。
-	AssignAdminIDs []string `toml:"assign_admin_ids"`
+
+	// Admin 是群管理工具的开关与白名单。
+	Admin GroupAdminConfig `toml:"admin"`
+}
+
+// GroupAdminConfig 是群管理工具（禁言/踢人/撤回）的配置。
+//
+// 为什么需要开关：参考实现 settings.py:101-146 有 MuteSettings / RecallSettings /
+// KickSettings 三组，默认 mute=True / recall=True / **kick=False**。
+// 踢人默认关闭是有理由的 —— settings.py:136 明写「需要 QQ 官方移除群成员接口权限」，
+// 没申请这个权限的机器人调它必然失败。
+//
+// 不开开关的后果不是「工具不可用」，而是「模型看得见、调了、然后报权限错」，
+// 白烧一轮思考。默认值与参考实现逐字一致。
+type GroupAdminConfig struct {
+	// Mute 允许模型禁言群成员。对应 settings.py MuteSettings.enable。
+	Mute bool `toml:"mute"`
+	// Recall 允许模型撤回消息。对应 RecallSettings.enable。
+	Recall bool `toml:"recall"`
+	// Kick 允许模型踢人。对应 KickSettings.enable，参考实现默认 false。
+	Kick bool `toml:"kick"`
+
+	// AllowedGroups 是允许执行群管理的群（group OpenID），空表示不限制。
+	AllowedGroups []string `toml:"allowed_groups"`
+	// ProtectedUsers 是不允许被禁言/踢人的用户（user OpenID），空表示不限制。
+	ProtectedUsers []string `toml:"protected_users"`
+
+	// MinMuteSeconds / MaxMuteSeconds 是禁言时长上下限（秒）。
+	// 参考实现 _set_member_mute 的钳制是 [60, 2592000]（1 分钟 ~ 30 天）。
+	MinMuteSeconds int `toml:"min_mute_seconds"`
+	MaxMuteSeconds int `toml:"max_mute_seconds"`
 }
 
 // MessageConfig 是消息接收过滤配置。
@@ -321,19 +570,92 @@ type MessageConfig struct {
 	GroupWhitelist []string `toml:"group_whitelist"`
 }
 
+// VisualConfig 是图片（多模态）配置。
+//
+// 对应参考实现 official_configs.py:335-420 的 VisualConfig。
+// 两个字段解决两件不同的事：
+//   - MaxImageNum 控制「一次请求里最多带几张图」——太多会变慢变贵；
+//   - ImageQuality 控制「每张图多大」——决定最长边，太多像素同样变慢变贵。
+//
+// **只做全局一份，不做模型级覆盖**：参考的 max_image_num 是全局的，
+// 而 image_quality 也是全局两档（official_configs.py:342-358）。
+// 早先审计报告建议做「模型级图片数量/尺寸上下限」，但逐行读参考后
+// 确认它是全局配置，模型级只有 `visual` 布尔开关 —— 多做一层
+// 会让「为什么这个模型的图被缩了」变成要翻两份配置才能回答。
+type VisualConfig struct {
+	// MaxImageNum 是一次多模态请求最多带多少张图。0 表示不限制。
+	//
+	// 默认 64，对齐参考 official_configs.py:360 的 `max_image_num`。
+	MaxImageNum int `toml:"max_image_num"`
+	// ImageQuality 是画质档：normal（最长边 512）/ high（1024）。
+	//
+	// 对齐参考 official_configs.py:342-358。等比例缩小、小图不放大。
+	// 留空或非法值按 normal 处理。
+	ImageQuality string `toml:"image_quality"`
+}
+
+// 画质档取值。
+const (
+	ImageQualityNormal = "normal"
+	ImageQualityHigh   = "high"
+)
+
+// ImageMaxSide 返回画质档对应的最长边像素。
+//
+// 512 / 1024 逐字对齐参考 official_configs.py:347-355 的描述
+// （「普通：最长边 512 像素」「超清：最长边 1024 像素」）。
+// 未知取值按 normal 处理，而不是报错：一个拼错的画质档
+// 不该让整轮思考失败。
+func (c *VisualConfig) ImageMaxSide() int {
+	switch strings.ToLower(strings.TrimSpace(c.ImageQuality)) {
+	case ImageQualityHigh:
+		return 1024
+	default:
+		return 512
+	}
+}
+
 // ResponseConfig 是回复后处理配置。
 type ResponseConfig struct {
 	// EnableSplit 允许把过长回复拆成多条。
 	EnableSplit bool `toml:"enable_split"`
 	// MaxLength 是单条最大长度。
 	MaxLength int `toml:"max_length"`
-	// MaxSentenceNum 是单条最大句数。
+	// MaxSentenceNum 是一条回复最多包含多少句（**总段数阈值**）。
+	//
+	// 语义与参考实现一致：`chat/utils/utils.py:488-493` 里它是
+	// 「分割后段数超过它就放弃本次分割」的总量阈值，而不是「单条最多几句」。
+	// 超过时的处置由 OverflowReturnAll 决定：
+	//   - true  → 用原始完整回复（宁可发一条长的）
+	//   - false → 用随机兜底回复（参考 `_get_random_default_reply`）
 	MaxSentenceNum int `toml:"max_sentence_num"`
 	// MaxSplitNum 是一次回复最多拆成几条。
 	MaxSplitNum int `toml:"max_split_num"`
+	// ProtectKaomoji 尽量避免把颜文字从中间拆开。
+	// 对应参考实现 response_splitter.enable_kaomoji_protection（默认 false）。
+	ProtectKaomoji bool `toml:"protect_kaomoji"`
+	// OverflowReturnAll 是句子太多时不强行截断、直接保留完整回复。
+	// 对应参考实现 response_splitter.enable_overflow_return_all（默认 false）。
+	OverflowReturnAll bool `toml:"overflow_return_all"`
 
 	// TypingSpeed 是模拟打字速度，0 最快，1 默认，2 更慢。
 	TypingSpeed float64 `toml:"typing_speed"`
+
+	// RemoveBracketContent 是「清理括号内容」。
+	//
+	// 对应参考实现 `response_post_process.remove_bracket_content`
+	// （`official_configs.py:4490-4501`，**默认 true**）：
+	// 规则后处理时把 `(...)` / `[...]` / `（...）` 里含中文的部分连同括号一起删掉，
+	// 也就是去掉模型的「动作描写」。已保护的颜文字不受影响。
+	//
+	// 1.4.5 的 changelog「支持单独设置后处理的括号剔除」就是把它从硬编码
+	// 提成可配置项。
+	//
+	// **注意字段名的正负**：本字段为 true 表示「删括号内容」（与参考同名同义）。
+	// 下游 `chat.SplitConfig.KeepBracketContent` 是它的取反 ——
+	// 之所以用反向命名，是因为 Go 的零值 false 必须对应「保留」，
+	// 否则解构体字面量漏填一项就静默变成「剥掉括号」。
+	RemoveBracketContent bool `toml:"remove_bracket_content"`
 }
 
 // LogConfig 是日志配置。
@@ -394,20 +716,24 @@ func Default() *Config {
 		Chat: ChatConfig{
 			MaxContextSize:        40,
 			MaxPrivateContextSize: 60,
-			EnableReplyAt:         true,
+			// token 模式默认关闭：它是「按模型实际用量裁切」，
+			// 需要模型返回 usage.prompt_tokens 才有意义。
+			// 默认值对齐参考实现 official_configs.py:889-934 的默认 false。
+			UseTokenLimit:           false,
+			MaxContextTokens:        30000,
+			PrivateUseTokenLimit:    false,
+			PrivateMaxContextTokens: 30000,
+			EnableReplyAt:           true,
 			Timing: ReplyTimingConfig{
-				DebounceMode:                        "natural",
-				TalkValue:                           1,
-				PrivateTalkValue:                    1,
-				MentionedBotReply:                   false,
+				DebounceMode:     "natural",
+				TalkValue:        1,
+				PrivateTalkValue: 1,
+				// 默认值与参考实现 official_configs.py:703-715 对齐：
+				// mentioned_bot_reply 默认 True（被叫名字就更容易回），
+				// inevitable_at_reply 默认 True（被 @ 尽量回）。
+				MentionedBotReply:                   true,
 				InevitableAtReply:                   true,
-				ReplyTriggerMode:                    "frequency",
 				PlannerInterruptMaxConsecutiveCount: 0,
-				MaxConsecutiveWaitCount:             3,
-				NoActionBackoffBaseSeconds:          15,
-				NoActionBackoffCapSeconds:           300,
-				NoActionBackoffStartCount:           2,
-				NoActionBackoffBypassPending:        6,
 			},
 			Style: ReplyStyleConfig{
 				GroupQuoteFrequency:   "occasionally",
@@ -429,6 +755,7 @@ func Default() *Config {
 				Learner:   TaskModelConfig{MaxTokens: 4096, Temperature: 0.7, SelectionStrategy: "balance", HardTimeout: 240},
 				VLM:       TaskModelConfig{MaxTokens: 4096, Temperature: 0.7, SelectionStrategy: "balance", HardTimeout: 240},
 				Embedding: TaskModelConfig{MaxTokens: 4096, Temperature: 0.7, SelectionStrategy: "balance", HardTimeout: 240},
+				Fast:      TaskModelConfig{MaxTokens: 2048, Temperature: 0.0, SelectionStrategy: "balance", HardTimeout: 60},
 			},
 		},
 		QQ: QQConfig{
@@ -436,6 +763,21 @@ func Default() *Config {
 			ReconnectDelaySec: 5,
 			// 1 << 25 = 群与私聊消息事件。
 			Intents: 1 << 25,
+			// 默认值与参考实现 settings.py:101-146 逐字一致：
+			// 禁言与撤回默认开，踢人默认关（需要额外申请接口权限）。
+			Admin: GroupAdminConfig{
+				Mute:           true,
+				Recall:         true,
+				Kick:           false,
+				MinMuteSeconds: 60,
+				MaxMuteSeconds: 2592000, // 30 天
+			},
+		},
+		Visual: VisualConfig{
+			// 64 张，对齐参考 official_configs.py:360。
+			MaxImageNum: 64,
+			// normal = 最长边 512（参考 official_configs.py:342-358）。
+			ImageQuality: ImageQualityNormal,
 		},
 		Response: ResponseConfig{
 			EnableSplit:    true,
@@ -443,6 +785,8 @@ func Default() *Config {
 			MaxSentenceNum: 8,
 			MaxSplitNum:    3,
 			TypingSpeed:    1,
+			// 参考默认 true（official_configs.py:4490）。
+			RemoveBracketContent: true,
 		},
 		Log: LogConfig{
 			Level:      "INFO",
@@ -529,16 +873,13 @@ func LoadOrCreate(path string) (*Config, bool, error) {
 }
 
 // Save 把配置写回 TOML。
+//
+// 统一走原子写（saveAtomic）。文件已有注释头则保留，
+// 没有则补默认说明头 —— 曾经这里是裸 os.WriteFile，
+// 与 Store.Update 是两条写盘路径，前者写到一半被杀会留下
+// 语法不完整的 TOML。
 func Save(cfg *Config, path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	raw, err := toml.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	header := []byte("# Oh-My-QQBot 配置文件\n# 修改后重启生效\n\n")
-	return os.WriteFile(path, append(header, raw...), 0o644)
+	return saveAtomic(cfg, path, []byte("# Oh-My-QQBot 配置文件\n# 修改后重启生效\n\n"))
 }
 
 // applyEnv 允许用环境变量覆盖敏感项。
@@ -580,6 +921,17 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	// 模型名与标识符必须是唯一的非空值。
+	//
+	// 为什么在这里挡：模型名是「任务绑定」的唯一键，重名会让
+	// ResolveModels 取到另一个模型（可能完全不支持工具调用），
+	// 而现象只是「机器人行为突然变差」；空 identifier 则会发出
+	// 一个 `"model": ""` 的请求，服务端 400，整轮思考失败。
+	// 两者都不如启动时报错来得清楚。
+	if err := c.validateModels(); err != nil {
+		return err
+	}
+
 	// 模型配置不在这里强制校验。
 	//
 	// 原因：没有模型时程序仍应能启动并连上 QQ，用于验证凭据与网关是否可用；
@@ -597,6 +949,32 @@ func (c *Config) Validate() error {
 	if c.Response.MaxSplitNum < 1 {
 		c.Response.MaxSplitNum = 3
 	}
+	// 画质档：未知取值归一成 normal（而不是报错）。
+	//
+	// 一个拼错的画质档不该让整轮思考失败；但也不能静默当成 high ——
+	// 那会让「我明明填了 normal 为什么还是慢」无从解释。
+	switch strings.ToLower(strings.TrimSpace(c.Visual.ImageQuality)) {
+	case ImageQualityHigh:
+		c.Visual.ImageQuality = ImageQualityHigh
+	case "", ImageQualityNormal:
+		c.Visual.ImageQuality = ImageQualityNormal
+	default:
+		c.Visual.ImageQuality = ImageQualityNormal
+	}
+	// 负数归一成 0（不限制）。0 是合法值，表示「不限制张数」，
+	// 不能用 0 值判断「未设置」（AGENTS 第 15 条同款）。
+	if c.Visual.MaxImageNum < 0 {
+		c.Visual.MaxImageNum = 0
+	}
+	if c.Response.TypingSpeed < 0 {
+		c.Response.TypingSpeed = 0
+	}
+	// 打字速度上限 2：对应参考实现 `official_configs.py:4517-4521`
+	// 的 `typing_speed: float = Field(default=1.0, ge=0, le=2)`。
+	// 超过 2 会让「100 个汉字的回复」等 60 秒以上，看起来像卡死。
+	if c.Response.TypingSpeed > 2 {
+		c.Response.TypingSpeed = 2
+	}
 
 	// 关键词规则的正则在启动时编译一次，配错了当场报错而不是等到命中才炸。
 	for i, rule := range c.Keyword.Rules {
@@ -608,6 +986,18 @@ func (c *Config) Validate() error {
 		}
 		for _, pattern := range rule.Regex {
 			if _, err := regexp.Compile(pattern); err != nil {
+				// 中文命名组是 MaiBot（Python）能写、我们（Go）写不了的一处。
+				// Go 的 regexp 只接受 ASCII 组名，而参考文档里的示例是
+				// (?P<称呼>...) 这种中文组名 —— 用户照着抄过来必然编译失败。
+				// 单独给一句能照着改的提示，否则他只看到「invalid named capture」
+				// 这种完全指不到出路的错误。
+				if strings.Contains(err.Error(), "invalid named capture") {
+					return fmt.Errorf(
+						"keyword.rules[%d] 的正则 %q 含非 ASCII 命名捕获组（如 (?P<中文>)）："+
+							"Go 的正则只接受英文组名。改用未命名组 (...)，"+
+							"reaction 里照常写 [中文占位] 即可，会按捕获组顺序对应",
+						i, pattern)
+				}
 				return fmt.Errorf("keyword.rules[%d] 的正则 %q 无效: %w", i, pattern, err)
 			}
 		}
@@ -656,6 +1046,48 @@ func (c *Config) Validate() error {
 		c.Learning.ExpressionMaxUsed = 5
 	}
 
+	// 上下文窗口下限。
+	//
+	// 参考实现给的是 50 / 75（`official_configs.py:855-887`）。我们不强制同值
+	// （默认 40 / 60 是刻意的省 token 选择），但要让一个明显不合理的值
+	// 回到可用区间：0 或负数会让 trimHistory 每次都把历史删光，
+	// 表现是「机器人完全记不住上一句话」，而且没有任何报错。
+	//
+	// 下限取 1 而不是 5：`MIN_RETAINED_CHAT_MESSAGES = 5` 是**裁切保护**
+	// （不许裁到少于 5 条），不是配置下限。用户真想把窗口设成 2 条
+	// 是合法意图（省 token 的极端配置），不该被我们改成 40。
+	if c.Chat.MaxContextSize < 1 {
+		c.Chat.MaxContextSize = 40
+	}
+	if c.Chat.MaxPrivateContextSize < 1 {
+		c.Chat.MaxPrivateContextSize = 60
+	}
+
+	return nil
+}
+
+// validateModels 校验模型名与标识符。
+//
+// 拆成独立函数是为了让 Validate 保持可读：这一段有 4 条独立约束。
+// 注意它**不**校验「任务绑定的模型真的存在」—— 那件事由
+// `ResolveModels` 在调用时返回空列表、由 llm 层报「没有可用模型」，
+// 因为用户可能先填任务再补模型定义，中途保存不该被拦住。
+func (c *Config) validateModels() error {
+	seen := make(map[string]int, len(c.LLM.Models))
+	for i, m := range c.LLM.Models {
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			return fmt.Errorf("llm.models[%d].name 不能为空", i)
+		}
+		if prev, ok := seen[name]; ok {
+			return fmt.Errorf("llm.models[%d].name %q 与 llm.models[%d] 重名：模型名是任务绑定的唯一键",
+				i, name, prev)
+		}
+		seen[name] = i
+		if strings.TrimSpace(m.ModelIdentifier) == "" {
+			return fmt.Errorf("llm.models[%d]（%s）的 model_identifier 不能为空", i, name)
+		}
+	}
 	return nil
 }
 
@@ -682,12 +1114,67 @@ func (c *Config) SessionContextSize(isGroup bool) int {
 	return c.Chat.MaxPrivateContextSize
 }
 
+// MaxContextTokens 返回指定聊天类型的 token 上限。
+//
+// 返回 0 表示不按 token 裁切（该聊天类型没开 use_token_limit）。
+// 对齐参考实现 runtime.py:224-228 的 `_max_context_tokens`：
+// 开关关着就是 None，上层据此走条数逻辑。
+func (c *Config) MaxContextTokens(isGroup bool) int {
+	if isGroup && c.Chat.UseTokenLimit {
+		return c.Chat.MaxContextTokens
+	}
+	if !isGroup && c.Chat.PrivateUseTokenLimit {
+		return c.Chat.PrivateMaxContextTokens
+	}
+	return 0
+}
+
 // TalkValue 返回指定聊天类型的发言频率。
+// TalkValue 返回不带会话上下文的查看频率（概览页、探针工具用）。
+//
+// **聊天链路不该用这个** —— 它拿不到 platform/targetID，
+// 匹配不了动态发言规则组。见 TalkValueFor。
+//
+// 私聊仍返回 private_talk_value（旧语义），不是 TalkValueFor 的
+// 「暂停 ? 0 : 1」：这个函数被测试与概览页用来展示「配置里填了多少」，
+// 它不该掺入运行时判定。
 func (c *Config) TalkValue(isGroup bool) float64 {
 	if isGroup {
 		return c.Chat.Timing.TalkValue
 	}
 	return c.Chat.Timing.PrivateTalkValue
+}
+
+// TalkValueFor 按动态发言规则组计算某个会话的查看频率。
+//
+// 对应参考 `ChatConfigUtils.get_talk_value`（common/utils/utils_config.py:466-500）：
+//
+//	私聊：paused ? 0 : 1（私聊不看概率；参考的私聊路径就是这两行）
+//	群聊：命中规则用规则值，否则用全局 chat.timing.talk_value
+//
+// 与 TalkValue 的分工：那个是无会话上下文的简化版（探针工具、概览页用），
+// 这个才是聊天链路该调的 —— 它有 platform 与 targetID，能匹配规则。
+//
+// 时间取 time.Now() 的本地时区：规则里的「23:00-02:00」指的是
+// 用户所在时区的晚上，不是 UTC。用 UTC 会让「晚上少说话」在
+// 半夜生效 —— 而那种错不会报错，只表现为「规则好像没起作用」。
+func (c *Config) TalkValueFor(platform, targetID string, isGroup bool, now time.Time) float64 {
+	if !isGroup {
+		// 私聊路径对齐参考：暂停 → 0，否则恒为 1。
+		//
+		// 这里**不查规则组**：参考的私聊分支在 talk_rule 匹配之前就 return 了
+		// （`if is_group_chat is False: return 0.0 if paused else 1.0`）。
+		// 私聊的意思就是「对方在跟我说话」，不存在「看不看」的概率问题。
+		if c.ShouldPausePrivate(platform, targetID) {
+			return 0
+		}
+		return 1
+	}
+
+	if v, ok := c.Chat.Timing.TalkRuleGroups.MatchTalkValue(platform, targetID, true, now); ok {
+		return v
+	}
+	return c.Chat.Timing.TalkValue
 }
 
 // TimeoutDuration 返回服务商的请求超时。
@@ -737,18 +1224,31 @@ func BuildAuthHeaderValue(prefix, key string) string {
 	return normalized + " " + key
 }
 
-// ModelIsVisual 判断某个任务的首选模型是否支持图片输入。
+// ModelIsVisual 判断某个任务**所有候选模型**是否都支持图片输入。
 //
 // 用途：决定要不要在请求里挂 image_url。给纯文本模型发图片会被服务端 400，
-// 所以这里宁可保守 —— 没配置或查不到就当作不支持。
+// 所以这里宁可保守 —— 没配置、查不到、或者只要有一个候选不支持，都当作不支持。
+//
+// 为什么要求「全部候选」而不是「首选候选」：
+// 多模型配置下每次请求会按策略（balance/random/sequential）挑一个真正发送，
+// 只检查 names[0] 的话，轮到纯文本模型时就会把 image_url 发出去，
+// 服务端直接 400，整轮思考失败 —— 表现是「机器人有时候收到图就不回话」，
+// 而且随机复现，极难排查。宁可整体不挂图（退化成语义理解），
+// 也不要随机整轮失败。
+//
+// 参考实现按单个模型的 `visual` 与 `image_quality` 逐模型判定
+// （`chat_loop_service.py:1078`、`official_configs.py:335-420` 的 `VisualConfig`），
+// 我们的形状等价：任一路径可能被选中，就必须都能吃图。
 func (c *Config) ModelIsVisual(task TaskName) bool {
 	names := c.ResolveModels(task)
 	if len(names) == 0 {
 		return false
 	}
-	m, err := c.Model(names[0])
-	if err != nil {
-		return false
+	for _, name := range names {
+		m, err := c.Model(name)
+		if err != nil || !m.Visual {
+			return false
+		}
 	}
-	return m.Visual
+	return true
 }

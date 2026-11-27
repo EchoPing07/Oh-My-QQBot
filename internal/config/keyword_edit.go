@@ -79,6 +79,15 @@ func (c *Config) ApplyKeywordRules(rules []KeywordRuleView) error {
 		}
 		for _, pattern := range regexes {
 			if _, err := regexp.Compile(pattern); err != nil {
+				// 与 config.Validate 给同一句提示：这个错误从通用信息里
+				// 看不出出路，必须直接告诉用户怎么改。
+				if strings.Contains(err.Error(), "invalid named capture") {
+					return fmt.Errorf(
+						"第 %d 条规则：正则 %q 含非 ASCII 命名捕获组（如 (?P<中文>)）。"+
+							"Go 的正则只接受英文组名，改用未命名组 (...) 即可，"+
+							"反应内容里的 [中文占位] 会按捕获组顺序对应",
+						i+1, pattern)
+				}
 				return fmt.Errorf("第 %d 条规则：正则 %q 无效: %w", i+1, pattern, err)
 			}
 		}

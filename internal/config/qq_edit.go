@@ -51,7 +51,7 @@ type QQView struct {
 	EnvAppID     bool `json:"env_app_id"`
 	EnvAppSecret bool `json:"env_app_secret"`
 	// Ready 表示凭据齐全，缺的部分在 Missing 里。
-	Ready bool     `json:"ready"`
+	Ready   bool     `json:"ready"`
 	Missing []string `json:"missing"`
 }
 

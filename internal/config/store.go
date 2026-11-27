@@ -59,18 +59,6 @@ type Store struct {
 	hookM sync.RWMutex
 }
 
-// NewStore 从磁盘加载配置并创建 Store。
-func NewStore(path string) (*Store, error) {
-	cfg, created, err := LoadOrCreate(path)
-	if err != nil {
-		return nil, err
-	}
-	_ = created
-	s := &Store{path: path}
-	s.cur.Store(cfg)
-	return s, nil
-}
-
 // NewStoreFrom 用一份已有的配置创建 Store（测试与首次启动用）。
 func NewStoreFrom(cfg *Config, path string) *Store {
 	s := &Store{path: path}
@@ -161,7 +149,7 @@ func (s *Store) Update(mutate func(*Config) error) error {
 		}
 
 		if s.path != "" {
-			if err := SaveAtomic(n, s.path); err != nil {
+			if err := saveAtomic(n, s.path, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -187,34 +175,6 @@ func (s *Store) runHooks(old, next *Config) {
 	}
 }
 
-// Reload 从磁盘重新加载，丢弃内存里的改动。
-func (s *Store) Reload() error {
-	if s.path == "" {
-		return errors.New("未绑定配置文件路径")
-	}
-
-	var old, next *Config
-	err := func() error {
-		s.writeMu.Lock()
-		defer s.writeMu.Unlock()
-
-		n, err := Load(s.path)
-		if err != nil {
-			return err
-		}
-		old = s.cur.Load()
-		next = n
-		s.cur.Store(n)
-		return nil
-	}()
-	if err != nil {
-		return err
-	}
-
-	s.runHooks(old, next)
-	return nil
-}
-
 // Clone 深拷贝一份配置。
 //
 // 手写而不是用反射/序列化：字段数量固定、改动频率低，
@@ -223,7 +183,7 @@ func (s *Store) Reload() error {
 // 慢一点，但加字段时不需要动这里。
 //
 // 失败时返回错误而不是「退化成 Default()」：
-// Update 的下一步就是 Validate + SaveAtomic，拿一份默认值去过校验
+// Update 的下一步就是 Validate + saveAtomic，拿一份默认值去过校验
 // 当然能通过，于是用户辛苦配的东西会被默认值默默覆盖，接口还回 200。
 // 宁可不保存，也不能把配置写丢。
 func (c *Config) Clone() (*Config, error) {
@@ -241,11 +201,11 @@ func (c *Config) Clone() (*Config, error) {
 	return out, nil
 }
 
-// SaveAtomic 先写临时文件再 rename，避免留下半截配置。
+// saveAtomic 先写临时文件再 rename，避免留下半截配置。
 //
 // 直接 os.WriteFile 的问题是：写到一半进程被杀/断电，
 // 磁盘上就是一个语法不完整的 TOML，下次启动直接报解析失败。
-func SaveAtomic(cfg *Config, path string) error {
+func saveAtomic(cfg *Config, path string, defaultHeader []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("创建配置目录 %s 失败: %w", dir, err)
@@ -256,12 +216,15 @@ func SaveAtomic(cfg *Config, path string) error {
 		return fmt.Errorf("序列化配置失败: %w", err)
 	}
 
-	// 保留原有的注释头（用户手写的说明不要每次保存都被抹掉）。
+	// 保留原有的注释头（用户手写的说明不要每次保存都被抹掉）；
+	// 没有旧文件时补 defaultHeader（Save 传入默认说明头，Update 传 nil）。
 	content := raw
 	if prev, err := os.ReadFile(path); err == nil {
 		if header := leadingComments(prev); len(header) > 0 {
 			content = append(header, raw...)
 		}
+	} else if len(defaultHeader) > 0 {
+		content = append(defaultHeader, raw...)
 	}
 
 	tmp, err := os.CreateTemp(dir, ".config-*.toml")
@@ -330,17 +293,10 @@ func Wrap(cfg *Config) *Store {
 // LoadOrCreateStore 是 LoadOrCreate 的 Store 版本。
 //
 // 返回 created=true 表示刚生成了默认配置（此时调用方通常应该提示用户去填凭据）。
-func LoadOrCreateStore(path string) (s *Store, created bool, err error) {
-	if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
-		cfg := Default()
-		if saveErr := Save(cfg, path); saveErr != nil {
-			return nil, false, saveErr
-		}
-		return NewStoreFrom(cfg, path), true, nil
-	}
-	cfg, err := Load(path)
+func LoadOrCreateStore(path string) (*Store, bool, error) {
+	cfg, created, err := LoadOrCreate(path)
 	if err != nil {
 		return nil, false, err
 	}
-	return NewStoreFrom(cfg, path), false, nil
+	return NewStoreFrom(cfg, path), created, nil
 }

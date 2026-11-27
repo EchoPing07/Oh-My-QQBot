@@ -12,6 +12,19 @@ const (
 	TaskLearner   TaskName = "learner"
 	TaskVLM       TaskName = "vlm"
 	TaskEmbedding TaskName = "embedding"
+	// TaskFast 是「便宜、要快、不该占主模型」的任务槽。
+	//
+	// 对应参考实现的 `fast_model`（`llm_models/utils_model.py` 里
+	// `LLMServiceClient("fast_model", ...)`），挂在动作判断器
+	// （`planner_action_judge.py:105`）与 LLM 断句
+	// （`llm_sentence_splitter.py` 的 `LLMServiceClient(task_name="fast_model")`）
+	// 上。1.4.6 的 changelog 还专门写了「调整部分模型分工，使 fast_model
+	// 作用于更多需要快速反应的任务」。
+	//
+	// 我们不引入新配置节也能用：**没配就回退 utils**（见 ResolveModels），
+	// 所以这个槽是「可选的覆盖」，不是必需项。这样既对齐了参考的意图，
+	// 又不需要用户多配一份模型才能启动。
+	TaskFast TaskName = "fast"
 )
 
 // Provider 按名字查找服务商。
@@ -49,6 +62,8 @@ func (c *Config) Task(name TaskName) TaskModelConfig {
 		return c.LLM.Tasks.VLM
 	case TaskEmbedding:
 		return c.LLM.Tasks.Embedding
+	case TaskFast:
+		return c.LLM.Tasks.Fast
 	}
 	return c.LLM.Tasks.Utils
 }
@@ -70,6 +85,11 @@ func (c *Config) ResolveModels(name TaskName) []string {
 		return c.Task(TaskPlanner).Models
 	case TaskLearner:
 		return c.Task(TaskUtils).Models
+	case TaskFast:
+		// fast 没配就回退 utils：这样「不配也能跑」，
+		// 与参考实现里 fast_model 必须显式配置不同 —— 那是有意的偏离，
+		// 理由见 TaskFast 的注释。
+		return c.Task(TaskUtils).Models
 	}
 	return nil
 }
@@ -81,10 +101,4 @@ func (c *Config) PrimaryModel(name TaskName) (string, error) {
 		return "", fmt.Errorf("任务 %s 没有可用模型", name)
 	}
 	return models[0], nil
-}
-
-// HasModel 判断某个模型是否已配置。
-func (c *Config) HasModel(name string) bool {
-	_, err := c.Model(name)
-	return err == nil
 }

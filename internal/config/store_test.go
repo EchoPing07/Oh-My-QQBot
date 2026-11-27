@@ -138,11 +138,11 @@ func TestStoreUpdateWritesFile(t *testing.T) {
 	}
 }
 
-// TestSaveAtomicLeavesNoTempFile 防：临时文件残留。
-func TestSaveAtomicLeavesNoTempFile(t *testing.T) {
+// TestSaveLeavesNoTempFile 防：临时文件残留。
+func TestSaveLeavesNoTempFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
-	if err := SaveAtomic(Default(), path); err != nil {
+	if err := Save(Default(), path); err != nil {
 		t.Fatalf("保存失败: %v", err)
 	}
 
@@ -159,6 +159,39 @@ func TestSaveAtomicLeavesNoTempFile(t *testing.T) {
 	}
 }
 
+// TestSaveCreatesNestedDir 防：配置路径的父目录不存在时保存失败。
+//
+// `-config a/b/c/config.toml` 是很自然的用法（按环境分目录），
+// saveAtomic 里的 MkdirAll 就是为它准备的；删掉这一行只会表现为
+// 「首次启动生不成配置文件」，而错误信息指向的是更下游的地方。
+func TestSaveCreatesNestedDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a", "b", "c")
+	path := filepath.Join(dir, "config.toml")
+	if err := Save(Default(), path); err != nil {
+		t.Fatalf("多级目录下保存失败: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("文件不存在: %v", err)
+	}
+}
+
+// TestSaveOverPathIsDir 防：目标是目录时静默成功或 panic。
+//
+// 只要求「返回错误而不是 panic」：拿不到旧注释头就直接写新内容，
+// 比因为一个权限问题导致保存不了要好；但 rename 到目录上必然失败，
+// 这个失败必须作为错误传出去（否则用户看到「保存成功、重启就没了」）。
+func TestSaveOverPathIsDir(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatalf("建目录失败: %v", err)
+	}
+	// 不同平台对 rename 覆盖目录的态度不同，成功也不算错。
+	if err := Save(Default(), path); err == nil {
+		t.Log("在当前平台上 rename 覆盖目录成功了（不视为失败）")
+	}
+}
+
 // TestLeadingCommentsKept 防：保存后把用户手写的注释头抹掉。
 func TestLeadingCommentsKept(t *testing.T) {
 	dir := t.TempDir()
@@ -171,7 +204,7 @@ func TestLeadingCommentsKept(t *testing.T) {
 
 	cfg := Default()
 	cfg.Bot.Nickname = "新名字"
-	if err := SaveAtomic(cfg, path); err != nil {
+	if err := Save(cfg, path); err != nil {
 		t.Fatalf("保存失败: %v", err)
 	}
 
@@ -402,43 +435,15 @@ func TestNewStoreAndReload(t *testing.T) {
 		t.Fatalf("写配置失败: %v", err)
 	}
 
-	s, err := NewStore(path)
+	s, _, err := LoadOrCreateStore(path)
 	if err != nil {
-		t.Fatalf("NewStore 失败: %v", err)
+		t.Fatalf("LoadOrCreateStore 失败: %v", err)
 	}
 	if s.Get().Bot.Nickname != "磁盘上的名字" {
 		t.Errorf("加载后 nickname = %q", s.Get().Bot.Nickname)
 	}
 	if s.Path() != path {
 		t.Errorf("Path = %q，期望 %q", s.Path(), path)
-	}
-
-	// 内存里改一份，再从磁盘 Reload 应当丢掉改动。
-	if err := s.Update(func(c *Config) error {
-		c.Bot.Nickname = "内存里改的"
-		return nil
-	}); err != nil {
-		t.Fatalf("更新失败: %v", err)
-	}
-	// 手工把文件改回另一个值，证明 Reload 读的是磁盘。
-	disk := Default()
-	disk.Bot.Nickname = "磁盘上又改了"
-	if err := Save(disk, path); err != nil {
-		t.Fatalf("写配置失败: %v", err)
-	}
-	if err := s.Reload(); err != nil {
-		t.Fatalf("Reload 失败: %v", err)
-	}
-	if s.Get().Bot.Nickname != "磁盘上又改了" {
-		t.Errorf("Reload 后 nickname = %q", s.Get().Bot.Nickname)
-	}
-}
-
-// TestReloadWithoutPath 防：未绑路径时 Reload 静默成功。
-func TestReloadWithoutPath(t *testing.T) {
-	s := NewStoreFrom(Default(), "")
-	if err := s.Reload(); err == nil {
-		t.Error("未绑路径时 Reload 应当报错")
 	}
 }
 
@@ -564,11 +569,11 @@ func TestWrapNilAndValue(t *testing.T) {
 	}
 }
 
-// TestSaveAtomicCreatesDir 防：配置目录不存在时直接失败。
-func TestSaveAtomicCreatesDir(t *testing.T) {
+// TestSaveCreatesDir 防：配置目录不存在时直接失败。
+func TestSaveCreatesDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "a", "b", "c")
 	path := filepath.Join(dir, "config.toml")
-	if err := SaveAtomic(Default(), path); err != nil {
+	if err := Save(Default(), path); err != nil {
 		t.Fatalf("多级目录下保存失败: %v", err)
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -576,11 +581,11 @@ func TestSaveAtomicCreatesDir(t *testing.T) {
 	}
 }
 
-// TestSaveAtomicOnCorruptExisting 覆盖「原文件不可读」分支。
+// TestSaveOnCorruptExisting 覆盖「原文件不可读」分支。
 //
 // 读不到旧文件时不该失败：拿不到注释头就直接写新内容，
 // 比因为一个读权限问题导致保存不了要好。
-func TestSaveAtomicOnCorruptExisting(t *testing.T) {
+func TestSaveOnCorruptExisting(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
 	// 存在但是个目录：ReadFile 会失败。
@@ -588,7 +593,7 @@ func TestSaveAtomicOnCorruptExisting(t *testing.T) {
 		t.Fatalf("建目录失败: %v", err)
 	}
 	// rename 到目录上会失败，这里只要求它返回错误而不是 panic。
-	if err := SaveAtomic(Default(), path); err == nil {
+	if err := Save(Default(), path); err == nil {
 		t.Log("在当前平台上 rename 覆盖目录成功了（不视为失败）")
 	}
 }
@@ -730,7 +735,6 @@ func TestEnumValuesEnforced(t *testing.T) {
 	}{
 		{"chat.timing.debounce_mode", "超快"},
 		{"chat.timing.debounce_mode", ""},
-		{"chat.timing.reply_trigger_mode", "random"},
 		{"chat.style.group_quote_frequency", "always"},
 		{"chat.style.private_quote_frequency", "sometimes"},
 		{"log.level", "VERBOSE"},
@@ -756,7 +760,7 @@ func TestEnumValuesEnforced(t *testing.T) {
 // TestCloneErrorInsteadOfDefault 防：Clone 失败时退化成默认值。
 //
 // 早先的实现 Clone 失败就 return Default()，而 Update 的下一步是
-// Validate + SaveAtomic —— 默认值当然能过校验，于是用户辛苦配的东西
+// Validate + Save —— 默认值当然能过校验，于是用户辛苦配的东西
 // 被默认值默默覆盖，接口还返回 200。宁可不保存也不能写丢。
 func TestCloneErrorInsteadOfDefault(t *testing.T) {
 	var nilCfg *Config
@@ -788,7 +792,7 @@ func TestConcurrentSavesKeepBothChanges(t *testing.T) {
 	if err := Save(Default(), path); err != nil {
 		t.Fatalf("写初始配置失败: %v", err)
 	}
-	s, err := NewStore(path)
+	s, _, err := LoadOrCreateStore(path)
 	if err != nil {
 		t.Fatalf("加载失败: %v", err)
 	}

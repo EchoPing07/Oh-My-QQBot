@@ -31,13 +31,18 @@ type ProviderView struct {
 	BaseURL          string `json:"base_url"`
 	AuthType         string `json:"auth_type"`
 	AuthHeaderName   string `json:"auth_header_name"`
-	AuthHeaderPrefix string `json:"auth_header_prefix"`
 	AuthQueryName    string `json:"auth_query_name"`
 	Timeout          int    `json:"timeout"`
 	MaxRetry         int    `json:"max_retry"`
 	RetryInterval    int    `json:"retry_interval"`
 	// HasAPIKey 只表示「已配置」，不回显值。
 	HasAPIKey bool `json:"has_api_key"`
+	// HasAuthHeaderPrefix 只表示「已配置鉴权头前缀」，不回显值。
+	//
+	// 为什么不回显：这个字段常被用来存密钥的一部分（有些中转站
+	// 把 key 直接拼在头里而不带前缀），与 APIKey 同性质。
+	// 前端据此把输入框显示成「已配置，留空表示不修改」。
+	HasAuthHeaderPrefix bool `json:"has_auth_header_prefix"`
 	// ModelCount 是该厂商下的模型数，前端用来在侧栏显示徽标。
 	ModelCount int `json:"model_count"`
 }
@@ -58,6 +63,16 @@ type ModelView struct {
 	Dimension       *int     `json:"dimension"`
 	PriceIn         float64  `json:"price_in"`
 	PriceOut        float64  `json:"price_out"`
+	// CachePriceIn 是缓存命中的输入单价，nil 表示未配置（按 PriceIn 计）。
+	//
+	// 必须是指针：0 是**有意义的取值**（缓存命中免费），
+	// 与「没配」是两件事。用 float64 的话两者分不开，
+	// 而「配了 0 却被当成没配」会让花费统计凭空多算一倍。
+	CachePriceIn *float64 `json:"cache_price_in"`
+	// SendTemperature 控制是否发送 temperature，nil = 默认发送。
+	SendTemperature *bool `json:"send_temperature"`
+	// ReasoningParseMode：auto / native / think_tag / none，空串 = auto。
+	ReasoningParseMode string `json:"reasoning_parse_mode"`
 }
 
 // TaskView 是返回给前端的任务绑定视图。
@@ -84,7 +99,12 @@ type LLMView struct {
 //
 // 顺序有讲究：planner / replyer 最常用放最前，
 // embedding 是「配错了整套记忆检索就不可用」，放最后但要显眼。
-var taskOrder = []string{"planner", "replyer", "utils", "learner", "vlm", "embedding"}
+//
+// fast 排在 utils 之后：它的语义是「utils 的可选覆盖」，
+// 留空就回退 utils，所以放在它旁边最容易看懂。参考实现里
+// fast_model 是必配项（1.4.6 还专门扩大了它的作用范围），
+// 我们做成「不配也能跑」，见 config.TaskFast 的注释。
+var taskOrder = []string{"planner", "replyer", "utils", "fast", "learner", "vlm", "embedding"}
 
 // TaskOrder 返回任务展示顺序。
 func TaskOrder() []string { return append([]string(nil), taskOrder...) }
@@ -109,14 +129,14 @@ func (c *Config) LLMSnapshot() LLMView {
 			Name:             p.Name,
 			BaseURL:          p.BaseURL,
 			AuthType:         p.AuthType,
-			AuthHeaderName:   p.AuthHeaderName,
-			AuthHeaderPrefix: p.AuthHeaderPrefix,
-			AuthQueryName:    p.AuthQueryName,
-			Timeout:          p.Timeout,
-			MaxRetry:         p.MaxRetry,
-			RetryInterval:    p.RetryInterval,
-			HasAPIKey:        p.APIKey != "",
-			ModelCount:       counts[p.Name],
+			AuthHeaderName:      p.AuthHeaderName,
+			AuthQueryName:       p.AuthQueryName,
+			Timeout:             p.Timeout,
+			MaxRetry:            p.MaxRetry,
+			RetryInterval:       p.RetryInterval,
+			HasAPIKey:           p.APIKey != "",
+			HasAuthHeaderPrefix: p.AuthHeaderPrefix != "",
+			ModelCount:          counts[p.Name],
 		})
 	}
 
@@ -130,8 +150,11 @@ func (c *Config) LLMSnapshot() LLMView {
 			Temperature:     m.Temperature,
 			MaxTokens:       m.MaxTokens,
 			Dimension:       m.Dimension,
-			PriceIn:         m.PriceIn,
-			PriceOut:        m.PriceOut,
+			PriceIn:            m.PriceIn,
+			PriceOut:           m.PriceOut,
+			CachePriceIn:       m.CachePriceIn,
+			SendTemperature:    m.SendTemperature,
+			ReasoningParseMode: strings.TrimSpace(m.ReasoningParseMode),
 		})
 	}
 
@@ -167,6 +190,8 @@ func (t *TasksConfig) byName(name string) *TaskModelConfig {
 		return &t.VLM
 	case "embedding":
 		return &t.Embedding
+	case "fast":
+		return &t.Fast
 	}
 	return nil
 }
@@ -235,12 +260,37 @@ func (c *Config) ApplyProviderPatch(p ProviderPatch) error {
 		Name:             name,
 		BaseURL:          base,
 		AuthType:         orDefault(p.AuthType, "bearer"),
-		AuthHeaderName:   p.AuthHeaderName,
+		AuthHeaderName:   strings.TrimSpace(p.AuthHeaderName),
 		AuthHeaderPrefix: p.AuthHeaderPrefix,
-		AuthQueryName:    p.AuthQueryName,
+		AuthQueryName:    strings.TrimSpace(p.AuthQueryName),
 		Timeout:          p.Timeout,
 		MaxRetry:         p.MaxRetry,
 		RetryInterval:    p.RetryInterval,
+	}
+	// 保留网页表单之外的字段，并对「留空」沿用「保持原值」约定。
+	//
+	// DefaultHeaders / DefaultQuery 只能写进 config.toml（WebUI 没有对应控件）。
+	// 不继承的话，用户在网页上改一次厂商名或超时，这两个映射就被清空了 ——
+	// 而自建中转站往往正是靠它们才能鉴权，症状是「保存了一下配置，
+	// 模型全部 401」，且看不出是保存引起的。
+	//
+	// AuthHeaderName / AuthHeaderPrefix / AuthQueryName 有控件，但同样按
+	// 「留空 = 不改」处理：鉴权头的值本身就是密钥的一部分，
+	// 前端不回显它是为了不泄漏，而不回显就不该顺带清掉它。
+	// 这三个字段的契约与 APIKey 完全一致，用户想清掉就切鉴权方式。
+	if idx >= 0 {
+		prev := c.LLM.Providers[idx]
+		next.DefaultHeaders = prev.DefaultHeaders
+		next.DefaultQuery = prev.DefaultQuery
+		if next.AuthHeaderName == "" {
+			next.AuthHeaderName = prev.AuthHeaderName
+		}
+		if next.AuthHeaderPrefix == "" {
+			next.AuthHeaderPrefix = prev.AuthHeaderPrefix
+		}
+		if next.AuthQueryName == "" {
+			next.AuthQueryName = prev.AuthQueryName
+		}
 	}
 	if next.Timeout <= 0 {
 		next.Timeout = 120
@@ -311,15 +361,14 @@ func (c *Config) DeleteProvider(name string) error {
 	c.LLM.Models = kept
 
 	// 任务里对已删模型的引用也要清掉，否则 ResolveModels 会取到空。
-	c.removeModelsFromTasks(name, nil)
+	c.removeModelsFromTasks(name)
 	return nil
 }
 
 // removeModelsFromTasks 从所有任务里剔除指定模型名。
 //
-// deleted 为 nil 时按「已不存在的模型」全量清理：
-// 删厂商会连带删模型，逐个传名字容易漏。
-func (c *Config) removeModelsFromTasks(providerName string, _ []string) {
+// 按「已不存在的模型」全量清理：删厂商会连带删模型，逐个传名字容易漏。
+func (c *Config) removeModelsFromTasks(providerName string) {
 	alive := make(map[string]bool, len(c.LLM.Models))
 	for _, m := range c.LLM.Models {
 		if providerName == "" || m.Provider != providerName {

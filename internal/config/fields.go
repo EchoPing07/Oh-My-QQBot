@@ -111,23 +111,34 @@ func EditableFields() []Field {
 		// schema 每次请求现算（tool.NewReplyToolFunc），所以即时生效。
 		{Key: "chat.enable_reply_at", Section: "聊天", Label: "回复时允许 @",
 			Kind: KindBool},
+		// token 模式：按模型返回的输入 token 数触发裁切，而不是按条数。
+		// 两者的差别见 trimHistory 的注释。开关默认关闭。
+		{Key: "chat.use_token_limit", Section: "聊天", Label: "群聊按 token 裁切上下文",
+			Help: "开启后由模型返回的输入 token 数触发。适合长文/多图会话", Kind: KindBool},
+		{Key: "chat.max_context_tokens", Section: "聊天", Label: "群聊上下文 token 上限",
+			Kind: KindInt, Min: minf(1000), Max: maxf(1000000)},
+		{Key: "chat.private_use_token_limit", Section: "聊天", Label: "私聊按 token 裁切上下文",
+			Kind: KindBool},
+		{Key: "chat.private_max_context_tokens", Section: "聊天", Label: "私聊上下文 token 上限",
+			Kind: KindInt, Min: minf(1000), Max: maxf(1000000)},
 		{Key: "chat.timing.debounce_mode", Section: "聊天", Label: "消息防抖档位",
 			Kind: KindEnum, Options: []string{"off", "fast", "natural", "steady"}},
 		{Key: "chat.timing.talk_value", Section: "聊天", Label: "群聊发言频率",
 			Help: "0 更安静，1 按正常频率", Kind: KindFloat, Min: minf(0), Max: maxf(1)},
-		{Key: "chat.timing.private_talk_value", Section: "聊天", Label: "私聊发言频率",
+		{Key: "chat.timing.private_reply_paused", Section: "聊天", Label: "暂停私聊回复",
+			Help: "开启后私聊只接收消息、不进入思考；具体某个私聊可用下面的暂停规则覆盖",
+			Kind: KindBool},
+		{Key: "chat.timing.private_talk_value", Section: "聊天", Label: "私聊发言频率（旧）",
+			Help: "1.4.8 已改用「暂停私聊回复」；这一项保留只为不破坏旧配置", 
 			Kind: KindFloat, Min: minf(0), Max: maxf(1)},
-		{Key: "chat.timing.reply_trigger_mode", Section: "聊天", Label: "触发模式",
-			Kind: KindEnum, Options: []string{"frequency", "dynamic"}},
+		// 触发模式（reply_trigger_mode）已删除：1.4.8 只有一个门控
+		// （每批一次概率抽签），不再有 frequency/dynamic 双轨可选。
 		{Key: "chat.timing.mentioned_bot_reply", Section: "聊天", Label: "提到名字更容易回复",
 			Kind: KindBool},
 		{Key: "chat.timing.inevitable_at_reply", Section: "聊天", Label: "被 @ 时尽量回复",
 			Kind: KindBool},
 		{Key: "chat.timing.planner_interrupt_max_consecutive_count", Section: "聊天",
 			Label: "思考被打断上限", Help: "0 表示完全不打断", Kind: KindInt, Min: minf(0), Max: maxf(20)},
-		{Key: "chat.timing.max_consecutive_wait_count", Section: "聊天",
-			Label: "最多连续 wait 次数", Kind: KindInt, Min: minf(1), Max: maxf(20)},
-
 		{Key: "chat.style.group_quote_frequency", Section: "引用", Label: "群聊引用频率",
 			Kind: KindEnum, Options: []string{"never", "occasionally", "often"}},
 		{Key: "chat.style.private_quote_frequency", Section: "引用", Label: "私聊引用频率",
@@ -144,8 +155,21 @@ func EditableFields() []Field {
 			Kind: KindInt, Min: minf(10), Max: maxf(4000)},
 		{Key: "response.max_sentence_num", Section: "回复", Label: "单条最大句数",
 			Kind: KindInt, Min: minf(1), Max: maxf(50)},
+		// 1.4.5「支持单独设置后处理的括号剔除」：删掉模型的动作描写，
+		// 默认 true（参考 official_configs.py:4490）。已保护的颜文字不受影响。
+		{Key: "response.remove_bracket_content", Section: "回复", Label: "清理括号内容",
+			Help: "删掉 (...) / [...] 里含中文的动作描写，默认开", Kind: KindBool},
 		{Key: "response.max_split_num", Section: "回复", Label: "最多拆成几条",
 			Kind: KindInt, Min: minf(1), Max: maxf(10)},
+		{Key: "visual.max_image_num", Section: "回复", Label: "一次请求最多带几张图",
+			Help: "0 表示不限制。图太多会变慢变贵", Kind: KindInt, Min: minf(0), Max: maxf(200)},
+		{Key: "visual.image_quality", Section: "回复", Label: "图片画质",
+			Help: "normal=最长边 512，high=1024；等比例缩小、小图不放大", Kind: KindEnum,
+			Options: []string{ImageQualityNormal, ImageQualityHigh}},
+		{Key: "response.protect_kaomoji", Section: "回复", Label: "保护颜文字",
+			Help: "尽量避免把颜文字从中间拆开", Kind: KindBool},
+		{Key: "response.overflow_return_all", Section: "回复", Label: "超限保留全文",
+			Help: "句子太多时不强行截断，直接保留完整回复", Kind: KindBool},
 		{Key: "response.typing_speed", Section: "回复", Label: "模拟打字速度",
 			Help: "0 最快，1 默认，2 更慢", Kind: KindFloat, Min: minf(0), Max: maxf(4)},
 
@@ -200,13 +224,29 @@ func EditableFields() []Field {
 		{Key: "learning.expression_max_used", Section: "学习", Label: "注入表达条数上限",
 			Kind: KindInt, Min: minf(1), Max: maxf(50)},
 
-		// —— 命令管理 ——
-		// 对应 MaiBot 的「麦麦设置 → 命令管理」页。
-		// 我们只有两条绑定命令（/assign_group_id、/assign_id），
-		// 所以不做它那种「逐命令配允许的人/群」的矩阵，只保留管理员名单。
-		// 留空表示不设限（单人群自用场景的默认值）。
-		{Key: "qq.assign_admin_ids", Section: "命令", Label: "管理员 OpenID",
-			Help: "留空表示任何人都能用绑定命令", Kind: KindStringList},
+
+		// —— 群管理 ——
+		// 三个工具各有开关，默认 mute/recall = true、kick = false
+		// （对齐参考实现 settings.py:101-146）。
+		//
+		// 为什么要开关而不是一律常开：关掉时不注册工具，模型在 schema 里
+		// 就看不见它。若改成「注册了但 Execute 里拒绝」，模型仍会先调一次、
+		// 再吃一个错误 —— 白烧一轮思考。踢人默认关正是这个理由：
+		// 它需要单独申请「移除群成员」接口权限。
+		{Key: "qq.admin.mute", Section: "群管理", Label: "允许禁言成员",
+			Help: "关闭后模型看不到 set_mute 工具", Kind: KindBool},
+		{Key: "qq.admin.recall", Section: "群管理", Label: "允许撤回消息",
+			Help: "关闭后模型看不到 recall_message 工具", Kind: KindBool},
+		{Key: "qq.admin.kick", Section: "群管理", Label: "允许移出成员",
+			Help: "需要 QQ 官方「移除群成员」接口权限，默认关闭", Kind: KindBool},
+		{Key: "qq.admin.min_mute_seconds", Section: "群管理", Label: "禁言最短秒数",
+			Help: "参考实现钳制下限是 60 秒", Kind: KindInt, Min: minf(1), Max: maxf(2592000)},
+		{Key: "qq.admin.max_mute_seconds", Section: "群管理", Label: "禁言最长秒数",
+			Help: "参考实现钳制上限是 30 天（2592000 秒）", Kind: KindInt, Min: minf(1), Max: maxf(2592000)},
+		{Key: "qq.admin.allowed_groups", Section: "群管理", Label: "允许管理的群",
+			Help: "group OpenID，留空表示不限制", Kind: KindStringList},
+		{Key: "qq.admin.protected_users", Section: "群管理", Label: "受保护的成员",
+			Help: "不允许被禁言/移出的 user OpenID，留空表示不限制", Kind: KindStringList},
 
 		// —— 运行 ——
 		// log.level 标不标 Restart：能就地生效。
@@ -270,22 +310,28 @@ func (c *Config) fieldValue(key string) (any, bool) {
 		return c.Chat.MaxPrivateContextSize, true
 	case "chat.enable_reply_at":
 		return c.Chat.EnableReplyAt, true
+	case "chat.use_token_limit":
+		return c.Chat.UseTokenLimit, true
+	case "chat.max_context_tokens":
+		return c.Chat.MaxContextTokens, true
+	case "chat.private_use_token_limit":
+		return c.Chat.PrivateUseTokenLimit, true
+	case "chat.private_max_context_tokens":
+		return c.Chat.PrivateMaxContextTokens, true
 	case "chat.timing.debounce_mode":
 		return c.Chat.Timing.DebounceMode, true
 	case "chat.timing.talk_value":
 		return c.Chat.Timing.TalkValue, true
+	case "chat.timing.private_reply_paused":
+		return c.Chat.Timing.PrivateReplyPaused, true
 	case "chat.timing.private_talk_value":
 		return c.Chat.Timing.PrivateTalkValue, true
-	case "chat.timing.reply_trigger_mode":
-		return c.Chat.Timing.ReplyTriggerMode, true
 	case "chat.timing.mentioned_bot_reply":
 		return c.Chat.Timing.MentionedBotReply, true
 	case "chat.timing.inevitable_at_reply":
 		return c.Chat.Timing.InevitableAtReply, true
 	case "chat.timing.planner_interrupt_max_consecutive_count":
 		return c.Chat.Timing.PlannerInterruptMaxConsecutiveCount, true
-	case "chat.timing.max_consecutive_wait_count":
-		return c.Chat.Timing.MaxConsecutiveWaitCount, true
 	case "chat.style.group_quote_frequency":
 		return c.Chat.Style.GroupQuoteFrequency, true
 	case "chat.style.private_quote_frequency":
@@ -301,8 +347,18 @@ func (c *Config) fieldValue(key string) (any, bool) {
 		return c.Response.MaxLength, true
 	case "response.max_sentence_num":
 		return c.Response.MaxSentenceNum, true
+	case "response.remove_bracket_content":
+		return c.Response.RemoveBracketContent, true
 	case "response.max_split_num":
 		return c.Response.MaxSplitNum, true
+	case "visual.max_image_num":
+		return c.Visual.MaxImageNum, true
+	case "visual.image_quality":
+		return c.Visual.ImageQuality, true
+	case "response.protect_kaomoji":
+		return c.Response.ProtectKaomoji, true
+	case "response.overflow_return_all":
+		return c.Response.OverflowReturnAll, true
 	case "response.typing_speed":
 		return c.Response.TypingSpeed, true
 
@@ -312,9 +368,6 @@ func (c *Config) fieldValue(key string) (any, bool) {
 		return c.Message.BanRegexes, true
 	case "message.group_whitelist":
 		return c.Message.GroupWhitelist, true
-
-	case "qq.assign_admin_ids":
-		return append([]string{}, c.QQ.AssignAdminIDs...), true
 
 	case "memory.enabled":
 		return c.Memory.Enabled, true
@@ -354,6 +407,22 @@ func (c *Config) fieldValue(key string) (any, bool) {
 		return c.Learning.MinMessages, true
 	case "learning.expression_max_used":
 		return c.Learning.ExpressionMaxUsed, true
+
+
+	case "qq.admin.mute":
+		return c.QQ.Admin.Mute, true
+	case "qq.admin.recall":
+		return c.QQ.Admin.Recall, true
+	case "qq.admin.kick":
+		return c.QQ.Admin.Kick, true
+	case "qq.admin.min_mute_seconds":
+		return c.QQ.Admin.MinMuteSeconds, true
+	case "qq.admin.max_mute_seconds":
+		return c.QQ.Admin.MaxMuteSeconds, true
+	case "qq.admin.allowed_groups":
+		return append([]string{}, c.QQ.Admin.AllowedGroups...), true
+	case "qq.admin.protected_users":
+		return append([]string{}, c.QQ.Admin.ProtectedUsers...), true
 
 	case "log.level":
 		return c.Log.Level, true
@@ -477,22 +546,28 @@ func (c *Config) applyFieldRaw(key string, raw any) error {
 		return setInt(&c.Chat.MaxPrivateContextSize, raw, key)
 	case "chat.enable_reply_at":
 		return setBool(&c.Chat.EnableReplyAt, raw, key)
+	case "chat.use_token_limit":
+		return setBool(&c.Chat.UseTokenLimit, raw, key)
+	case "chat.max_context_tokens":
+		return setInt(&c.Chat.MaxContextTokens, raw, key)
+	case "chat.private_use_token_limit":
+		return setBool(&c.Chat.PrivateUseTokenLimit, raw, key)
+	case "chat.private_max_context_tokens":
+		return setInt(&c.Chat.PrivateMaxContextTokens, raw, key)
 	case "chat.timing.debounce_mode":
 		return setString(&c.Chat.Timing.DebounceMode, raw, key)
 	case "chat.timing.talk_value":
 		return setFloat(&c.Chat.Timing.TalkValue, raw, key)
+	case "chat.timing.private_reply_paused":
+		return setBool(&c.Chat.Timing.PrivateReplyPaused, raw, key)
 	case "chat.timing.private_talk_value":
 		return setFloat(&c.Chat.Timing.PrivateTalkValue, raw, key)
-	case "chat.timing.reply_trigger_mode":
-		return setString(&c.Chat.Timing.ReplyTriggerMode, raw, key)
 	case "chat.timing.mentioned_bot_reply":
 		return setBool(&c.Chat.Timing.MentionedBotReply, raw, key)
 	case "chat.timing.inevitable_at_reply":
 		return setBool(&c.Chat.Timing.InevitableAtReply, raw, key)
 	case "chat.timing.planner_interrupt_max_consecutive_count":
 		return setInt(&c.Chat.Timing.PlannerInterruptMaxConsecutiveCount, raw, key)
-	case "chat.timing.max_consecutive_wait_count":
-		return setInt(&c.Chat.Timing.MaxConsecutiveWaitCount, raw, key)
 	case "chat.style.group_quote_frequency":
 		return setString(&c.Chat.Style.GroupQuoteFrequency, raw, key)
 	case "chat.style.private_quote_frequency":
@@ -508,8 +583,18 @@ func (c *Config) applyFieldRaw(key string, raw any) error {
 		return setInt(&c.Response.MaxLength, raw, key)
 	case "response.max_sentence_num":
 		return setInt(&c.Response.MaxSentenceNum, raw, key)
+	case "response.remove_bracket_content":
+		return setBool(&c.Response.RemoveBracketContent, raw, key)
 	case "response.max_split_num":
 		return setInt(&c.Response.MaxSplitNum, raw, key)
+	case "visual.max_image_num":
+		return setInt(&c.Visual.MaxImageNum, raw, key)
+	case "visual.image_quality":
+		return setString(&c.Visual.ImageQuality, raw, key)
+	case "response.protect_kaomoji":
+		return setBool(&c.Response.ProtectKaomoji, raw, key)
+	case "response.overflow_return_all":
+		return setBool(&c.Response.OverflowReturnAll, raw, key)
 	case "response.typing_speed":
 		return setFloat(&c.Response.TypingSpeed, raw, key)
 
@@ -519,9 +604,6 @@ func (c *Config) applyFieldRaw(key string, raw any) error {
 		return setStringList(&c.Message.BanRegexes, raw, key)
 	case "message.group_whitelist":
 		return setStringList(&c.Message.GroupWhitelist, raw, key)
-
-	case "qq.assign_admin_ids":
-		return setStringList(&c.QQ.AssignAdminIDs, raw, key)
 
 	case "memory.enabled":
 		return setBool(&c.Memory.Enabled, raw, key)
@@ -561,6 +643,22 @@ func (c *Config) applyFieldRaw(key string, raw any) error {
 		return setInt(&c.Learning.MinMessages, raw, key)
 	case "learning.expression_max_used":
 		return setInt(&c.Learning.ExpressionMaxUsed, raw, key)
+
+
+	case "qq.admin.mute":
+		return setBool(&c.QQ.Admin.Mute, raw, key)
+	case "qq.admin.recall":
+		return setBool(&c.QQ.Admin.Recall, raw, key)
+	case "qq.admin.kick":
+		return setBool(&c.QQ.Admin.Kick, raw, key)
+	case "qq.admin.min_mute_seconds":
+		return setInt(&c.QQ.Admin.MinMuteSeconds, raw, key)
+	case "qq.admin.max_mute_seconds":
+		return setInt(&c.QQ.Admin.MaxMuteSeconds, raw, key)
+	case "qq.admin.allowed_groups":
+		return setStringList(&c.QQ.Admin.AllowedGroups, raw, key)
+	case "qq.admin.protected_users":
+		return setStringList(&c.QQ.Admin.ProtectedUsers, raw, key)
 
 	case "log.level":
 		return setString(&c.Log.Level, raw, key)
